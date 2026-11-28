@@ -64,6 +64,14 @@ bin/wb-tls-bridge*
 __pycache__/
 *.py[cod]
 *$py.class
+
+# 本地运行日志（用户服务可能仍持有文件句柄）
+.run-*.log
+
+# Tailwind 构建依赖与本地调试产物
+node_modules/
+tailwind/.*.css
+tailwind/.*.html
 # PowerShell 里误写 `$null` 会生成这个零字节文件；它从来不是项目产物
 $null
 
