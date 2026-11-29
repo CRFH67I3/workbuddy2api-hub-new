@@ -296,12 +296,14 @@ class McpEndpointTests(unittest.TestCase):
 
     def test_media_tool_honours_key_model_allow_list(self):
         self.handler.key_entry = {"id": "k-1", "models": ["chat-only"]}
-        self.handler.body = {
-            "jsonrpc": "2.0", "id": 6, "method": "tools/call",
-            "params": {"name": "generate_image",
-                       "arguments": {"prompt": "a cat", "model": "image-model"}},
-        }
-        self.handler._handle_mcp()
+        with mock.patch.object(self.handler, "_media_catalog") as catalog:
+            self.handler.body = {
+                "jsonrpc": "2.0", "id": 6, "method": "tools/call",
+                "params": {"name": "generate_image",
+                           "arguments": {"prompt": "a cat", "model": "image-model"}},
+            }
+            self.handler._handle_mcp()
+        catalog.assert_not_called()
         result = self.handler.sent[1]["result"]
         self.assertTrue(result["isError"])
         self.assertIn("模型", result["content"][0]["text"])

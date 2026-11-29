@@ -13365,7 +13365,7 @@ def runtime_settings_view():
         "accounts_dir": ACCOUNTS_DIR,
         "usage_dir": USAGE_DIR,
         "settings_file": wb_settings.settings_path(ACCOUNTS_DIR),
-"version": "2.2.9",
+"version": "2.3.0",
     }
 def current_account():
     """Account used for display purposes (health / usage summaries)."""
@@ -23453,7 +23453,7 @@ class Handler(BaseHTTPRequestHandler):
             super().finish()
         except (ConnectionResetError, BrokenPipeError, ConnectionAbortedError):
             pass
-    server_version = "wb-proxy/2.2.9"
+    server_version = "wb-proxy/2.3.0"
     def log_message(self, fmt, *args):
         # 静默过滤前端看板高频定时心跳的正常 200 GET 请求（/logs、/usage、/accounts 轮询等）
         # 避免自增死循环刷屏与日志污染。遇 4xx/5xx 异常或所有非 GET 业务操作依然如实记录。
@@ -26911,6 +26911,11 @@ class Handler(BaseHTTPRequestHandler):
         prompt = payload.get("prompt")
         if not isinstance(prompt, str) or prompt.strip() == "":
             raise wb_media.MediaError("INVALID_ARGS", "prompt 必填，且必须是非空字符串")
+        requested = payload.get("model")
+        if isinstance(requested, str) and requested.strip():
+            blocked = self._key_model_error(requested.strip())
+            if blocked:
+                raise wb_media.MediaError("NO_MEDIA_MODEL", blocked)
         models = self._media_catalog(realm)
         tag = (wb_media.TAG_IMAGE_TO_IMAGE if kind == "edit"
                else wb_media.TAG_TEXT_TO_IMAGE)
@@ -27215,6 +27220,12 @@ class Handler(BaseHTTPRequestHandler):
                 % store.pending_count()))
         try:
             realm = self._media_realm(config)
+            requested = payload.get("model")
+            if isinstance(requested, str) and requested.strip():
+                blocked = self._key_model_error(requested.strip())
+                if blocked:
+                    return self._media_error(
+                        wb_media.MediaError("NO_MEDIA_MODEL", blocked))
             models = self._media_catalog(realm)
             # 参考素材也算"有输入图"：选模型要按 image-to-video 那一组走。
             ref_images = wb_media._reference_list(payload, "reference_images")
