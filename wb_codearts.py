@@ -17,11 +17,13 @@
 依赖：Python 3.9+ 标准库；密码学原语在 `wb_codearts_crypto.py`。
 """
 
+import http.client
 import io
 import json
 import os
 import secrets
 import socket
+import ssl
 import threading
 import time
 import urllib.error
@@ -132,6 +134,16 @@ DEFAULTS = {
     # 「账号 × 模型」不可用结论的有效期：套餐/福利轮换后结论自然过期，
     # 不需要人工清（移植自 codearts2api 的 availability.go，原值 30 分钟）。
     "model_unusable_ttl_seconds": 1800.0,
+    # ---- 冷却参数（默认值与下面的模块常量一致：不改变老安装的行为）----
+    # 这些时长原先写死在模块常量里，面板和 settings.json 都改不了。部署环境
+    # 差别很大（家里宽带抖动 vs 机房专线），把上限交给运维比统一 60s 更合适。
+    # 0 表示「不冷却」。
+    "soft_cooldown_seconds": SOFT_COOLDOWN,
+    "err_cooldown_seconds": ERR_COOLDOWN,
+    "err_threshold": ERR_THRESHOLD,
+    "credit_cooldown_seconds": CREDIT_COOLDOWN,
+    "auth_cooldown_seconds": AUTH_COOLDOWN,
+    "auth_cooldown_max_seconds": AUTH_COOLDOWN_MAX,
 }
 
 #: Verified with the upstream validation error: reasoning_effort must be one of
@@ -269,6 +281,24 @@ def load_config(accounts_dir):
         "model_unusable_ttl_seconds": _positive_float(
             raw.get("model_unusable_ttl_seconds"),
             DEFAULTS["model_unusable_ttl_seconds"], 0.0, 604800.0),
+        # 冷却参数。下界 0 = 明确允许「不冷却」；上界防止手滑写成一天。
+        "soft_cooldown_seconds": _positive_float(
+            raw.get("soft_cooldown_seconds"),
+            DEFAULTS["soft_cooldown_seconds"], 0.0, 3600.0),
+        "err_cooldown_seconds": _positive_float(
+            raw.get("err_cooldown_seconds"),
+            DEFAULTS["err_cooldown_seconds"], 0.0, 86400.0),
+        "err_threshold": _positive_int(
+            raw.get("err_threshold"), DEFAULTS["err_threshold"], 1, 100),
+        "credit_cooldown_seconds": _positive_float(
+            raw.get("credit_cooldown_seconds"),
+            DEFAULTS["credit_cooldown_seconds"], 0.0, 86400.0),
+        "auth_cooldown_seconds": _positive_float(
+            raw.get("auth_cooldown_seconds"),
+            DEFAULTS["auth_cooldown_seconds"], 0.0, 3600.0),
+        "auth_cooldown_max_seconds": _positive_float(
+            raw.get("auth_cooldown_max_seconds"),
+            DEFAULTS["auth_cooldown_max_seconds"], 0.0, 86400.0),
         "accounts_dir": accounts_dir,
     }
 
@@ -314,6 +344,25 @@ def save_config(accounts_dir, patch):
         merged["model_unusable_ttl_seconds"] = _positive_float(
             merged.get("model_unusable_ttl_seconds"),
             DEFAULTS["model_unusable_ttl_seconds"], 0.0, 604800.0)
+        # 冷却参数与 load_config 用同一套清洗规则，避免「load 时夹紧、save 时
+        # 原样写回」导致面板显示值与磁盘值不一致。
+        merged["soft_cooldown_seconds"] = _positive_float(
+            merged.get("soft_cooldown_seconds"),
+            DEFAULTS["soft_cooldown_seconds"], 0.0, 3600.0)
+        merged["err_cooldown_seconds"] = _positive_float(
+            merged.get("err_cooldown_seconds"),
+            DEFAULTS["err_cooldown_seconds"], 0.0, 86400.0)
+        merged["err_threshold"] = _positive_int(
+            merged.get("err_threshold"), DEFAULTS["err_threshold"], 1, 100)
+        merged["credit_cooldown_seconds"] = _positive_float(
+            merged.get("credit_cooldown_seconds"),
+            DEFAULTS["credit_cooldown_seconds"], 0.0, 86400.0)
+        merged["auth_cooldown_seconds"] = _positive_float(
+            merged.get("auth_cooldown_seconds"),
+            DEFAULTS["auth_cooldown_seconds"], 0.0, 3600.0)
+        merged["auth_cooldown_max_seconds"] = _positive_float(
+            merged.get("auth_cooldown_max_seconds"),
+            DEFAULTS["auth_cooldown_max_seconds"], 0.0, 86400.0)
         # 重新读 settings：`load_config` 只返回收敛后的 codearts 段，写回去要
         # 保留其它段（api_keys / realm / 媒体配置…），所以必须拿整份再合并。
         data = wb_settings.load(accounts_dir)
@@ -1022,9 +1071,13 @@ class CodeArtsPool(object):
             acct.last_error = text
         if not acct.needs_relogin:
             acct.auth_err_count = min(acct.auth_err_count + 1, AUTH_ERR_CAP)
-            delay = min(AUTH_COOLDOWN_MAX,
-                        AUTH_COOLDOWN * (2 ** (acct.auth_err_count - 1)))
-            acct.cool_until = time.time() + delay
+            base = self.config.get("auth_cooldown_seconds",
+                                   DEFAULTS["auth_cooldown_seconds"])
+            cap = self.config.get("auth_cooldown_max_seconds",
+                                  DEFAULTS["auth_cooldown_max_seconds"])
+            delay = min(cap, base * (2 ** (acct.auth_err_count - 1)))
+            if delay > 0:
+                acct.cool_until = time.time() + delay
         self.save_state()
 
     def note_error(self, acct, message, soft=False, terminal=False,
@@ -1034,13 +1087,25 @@ class CodeArtsPool(object):
             acct.disabled = True
             acct.disabled_reason = acct.last_error
         elif soft:
-            delay = SOFT_COOLDOWN if cooldown is None else max(0.0, float(cooldown))
-            acct.cool_until = time.time() + delay
+            if cooldown is None:
+                delay = float(self.config.get(
+                    "soft_cooldown_seconds",
+                    DEFAULTS["soft_cooldown_seconds"]))
+            else:
+                delay = max(0.0, float(cooldown))
+            if delay > 0:
+                acct.cool_until = time.time() + delay
         else:
             acct.err_count += 1
-            if acct.err_count >= ERR_THRESHOLD:
-                acct.cool_until = time.time() + ERR_COOLDOWN
+            threshold = int(self.config.get("err_threshold",
+                                            DEFAULTS["err_threshold"]))
+            if acct.err_count >= threshold:
                 acct.err_count = 0
+                delay = float(self.config.get(
+                    "err_cooldown_seconds",
+                    DEFAULTS["err_cooldown_seconds"]))
+                if delay > 0:
+                    acct.cool_until = time.time() + delay
         self.save_state()
 
 
@@ -2427,6 +2492,16 @@ def _client_chat(acct, body, session_key):
                     time.sleep(2.0 * (attempt + 1))
                     continue
             raise
+        except (ssl.SSLError, socket.timeout, TimeoutError, ConnectionError,
+                OSError, http.client.HTTPException) as exc:
+            # 握手成功但流内首包也可能是连接层异常（SSLV3_ALERT_BAD_RECORD_MAC /
+            # IncompleteRead / RemoteDisconnected 常发生在读完 200 响应头之后）。
+            # 这一层以前是裸 `except Exception: stream.close(); raise`，异常直接
+            # 冒到上层变成 500：既不换号也不留痕。归到 CodeArtsUnavailable 之后
+            # 走正常的「换下一个号」路径，且不会把账号打进冷却。
+            stream.close()
+            raise CodeArtsUnavailable(
+                "CodeArts 响应流中断：%s" % (exc or type(exc).__name__)) from None
         except Exception:
             stream.close()
             raise
@@ -2542,13 +2617,23 @@ def open_chat(config, body, session_key=None, allowed_accounts=None):
                     code=getattr(exc, "code", None))
                 continue
             soft = (exc.status == 429 or "429" in str(exc.code or ""))
-            cooldown = CREDIT_COOLDOWN if exc.code == "CREDIT_EXHAUSTED" else None
+            if exc.code == "CREDIT_EXHAUSTED":
+                cooldown = pool.config.get(
+                    "credit_cooldown_seconds",
+                    DEFAULTS["credit_cooldown_seconds"])
+            else:
+                cooldown = None
             pool.note_error(acct, str(exc), soft=soft, cooldown=cooldown)
             pool.release(acct)
             exclude.add(acct.uid)
             last_error = exc
         except CodeArtsUnavailable as exc:
-            pool.note_error(acct, str(exc), soft=True)
+            # 连接层错误（Connection reset / TLS BAD_RECORD_MAC / Remote end
+            # closed）说的是「本机到华为云的这条链路此刻不通」，不是「这个号
+            # 坏了」。旧实现把它当账号级软错误打 60 秒冷却，一次网络抖动就能
+            # 让整池账号轮着封一遍。现在只留痕不冷却：换下一个号继续试，失败
+            # 的号立刻回到候选。真正的账号级惩罚留给上游业务错误。
+            acct.last_error = str(exc)[:200]
             pool.release(acct)
             exclude.add(acct.uid)
             last_error = exc
