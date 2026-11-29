@@ -25,39 +25,38 @@ STYLES = "\n".join(re.findall(r"<style[^>]*>(.*?)</style>", HTML, re.S))
 def fixture(table_width=1073):
     headers = [
         '<th class="acct-check" style="text-align:center"></th>',
-        '<th style="text-align:center">版本</th>',
+        '<th style="text-align:center">档位</th>',
         '<th style="text-align:left">账号</th>',
+        '<th style="text-align:left">标签</th>',
         '<th style="text-align:center">状态</th>',
-        '<th style="text-align:center">今日活动</th>',
+        '<th style="text-align:center">活动</th>',
         '<th style="text-align:center">出口</th>',
         '<th style="text-align:center">权重</th>',
         '<th style="text-align:left">积分</th>',
-        '<th style="text-align:right">请求</th>',
-        '<th style="text-align:right">总 token</th>',
-        '<th style="text-align:right">缓存</th>',
+        '<th style="text-align:right">用量</th>',
         '<th style="text-align:center">操作</th>',
     ]
     colgroup = (
         '<colgroup>'
         '<col class="acct-col-check"><col class="acct-col-version"><col class="acct-col-name">'
-        '<col class="acct-col-status"><col class="acct-col-activity"><col class="acct-col-egress">'
-        '<col class="acct-col-weight"><col class="acct-col-credits"><col class="acct-col-requests">'
-        '<col class="acct-col-tokens"><col class="acct-col-cache"><col class="acct-col-actions">'
+        '<col class="acct-col-tags"><col class="acct-col-status"><col class="acct-col-activity">'
+        '<col class="acct-col-egress"><col class="acct-col-weight"><col class="acct-col-credits">'
+        '<col class="acct-col-usage"><col class="acct-col-actions">'
         '</colgroup>'
     )
     cells = [
         '<td class="acct-check" style="text-align:center"><input type="checkbox"></td>',
-        '<td style="text-align:center;white-space:nowrap" data-label="版本">INTL</td>',
+        '<td style="text-align:center;white-space:nowrap" data-label="档位">Free</td>',
         '<td style="text-align:left" data-label="账号"><div class="acct-name-row">'
         '<span class="acct-name" title="test-account">test-account</span></div></td>',
+        '<td style="text-align:left" data-label="标签"><div class="acct-chip-row">'
+        '<span class="badge mini">文本号池</span></div></td>',
         '<td style="text-align:center" data-label="状态">可用</td>',
         '<td style="text-align:center" data-label="今日活动">已完成</td>',
         '<td style="text-align:center" data-label="出口">默认</td>',
         '<td style="text-align:center;white-space:nowrap" data-label="权重">1</td>',
         '<td style="text-align:left;white-space:normal" data-label="积分">42</td>',
-        '<td style="text-align:right" data-label="请求">10</td>',
-        '<td style="text-align:right" data-label="总 token">1000</td>',
-        '<td style="text-align:right" data-label="缓存">500</td>',
+        '<td style="text-align:right" data-label="用量">1000 tok</td>',
         '<td class="acct-actions" style="text-align:center;white-space:nowrap;vertical-align:middle">'
         '<div class="acct-actions-col"><div class="acct-actions-row">'
         '<button class="sec mini">停用</button><button class="sec mini">测试</button>'
@@ -65,7 +64,7 @@ def fixture(table_width=1073):
     ]
     rows = (
         '<tr class="has-alert">' + "".join(cells) + "</tr>"
-        '<tr class="cool-row"><td colspan="12"><div class="cool-list">'
+        '<tr class="cool-row"><td colspan="11"><div class="cool-list">'
         '<span class="cool-pill">model-a · 撞线 12:00 · 恢复 18:00（时间为本地时间）</span>'
         "</div></td></tr>"
         "<tr>" + "".join(cells) + "</tr>"
@@ -133,6 +132,7 @@ class AccountTableStickyTests(unittest.TestCase):
                     accountLeft: ar.left,
                     accountRight: ar.right,
                     versionLeft: vr.left,
+                    versionRight: vr.right,
                     nameLeft: nr.left,
                     nameRight: nr.right,
                     nameWidth: nr.width,
@@ -147,13 +147,14 @@ class AccountTableStickyTests(unittest.TestCase):
         self.assertEqual(data["scrollLeft"], data["maxScroll"])
         self.assertEqual(data["accountPosition"], "sticky")
         self.assertAlmostEqual(data["versionLeft"], data["wrapLeft"] + 32, delta=1)
-        self.assertAlmostEqual(data["accountLeft"], data["wrapLeft"] + 100, delta=1)
+        self.assertAlmostEqual(data["accountLeft"], data["wrapLeft"] + 94, delta=1)
+        self.assertAlmostEqual(data["accountLeft"], data["versionRight"], delta=1)
         self.assertGreater(data["nameWidth"], 0)
         self.assertGreaterEqual(data["nameLeft"], data["wrapLeft"] - 1)
         self.assertLessEqual(data["nameRight"], data["wrapRight"] + 1)
         self.assertNotEqual(data["coolPosition"], "sticky")
 
-    def test_wide_desktop_spreads_extra_width_across_status_to_cache(self):
+    def test_wide_desktop_spreads_extra_width_across_tags_to_usage(self):
         page = self.page(1700, 950, table_width=1370)
         try:
             widths = page.locator("thead th").evaluate_all(
@@ -161,16 +162,15 @@ class AccountTableStickyTests(unittest.TestCase):
             )
         finally:
             page.close()
-        # 固定列保持像素宽，中间八列共享余量；不能只让出口/积分变宽。
+        # 固定列保持像素宽，中间七列共享余量。
         self.assertAlmostEqual(widths[0], 32, delta=1)
         self.assertAlmostEqual(widths[1], 62, delta=1)
-        self.assertAlmostEqual(widths[11], 252, delta=1)
-        for index in range(3, 11):
+        self.assertAlmostEqual(widths[10], 252, delta=1)
+        for index in range(3, 10):
             self.assertGreater(widths[index], 65)
-        self.assertGreater(widths[2], 210)
-        self.assertGreater(widths[7], widths[5])
-        self.assertGreater(widths[9], widths[8])
-        self.assertGreater(widths[9], widths[10])
+        self.assertGreater(widths[2], 110)
+        self.assertGreater(widths[8], widths[6])
+        self.assertGreater(widths[9], widths[6])
         self.assertAlmostEqual(widths[-1], 252, delta=1)
 
     def test_sticky_edges_use_plain_borders_without_shadows(self):
