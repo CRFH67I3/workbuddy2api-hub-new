@@ -28,6 +28,7 @@ import io
 import shutil
 import ipaddress
 from collections import OrderedDict, deque
+from datetime import date, timedelta
 import re
 import atexit
 import json
@@ -1914,6 +1915,14 @@ def range_query(query):
         values = query.get(name) or [None]
         return values[0] if values else None
     return first("range"), first("since"), first("until")
+
+
+def _usage_board_window(period, since, until, now):
+    if period in ("d3", "d30"):
+        return now - (3 if period == "d3" else 30) * 86400, now
+    return range_window(period, since, until)
+
+
 def row_outcome(row):
     """Terminal state of a request row.
 
@@ -8733,6 +8742,120 @@ def _new_analytics_model_stat():
     return {**_new_analytics_stat(), **dict.fromkeys(_MODEL_CREDIT_SAMPLE_FIELDS, 0)}
 
 
+def _model_credit_sample_tokens(row, outcome, values):
+    # Legacy rows use zero for missing billing data as well as free requests.
+    # Keep only complete text requests with a known positive charge.
+    if (outcome != "completed" or (row.get("kind") or "chat") != "chat"
+            or values[5] <= 0 or not math.isfinite(values[5])):
+        return 0
+    return max(0, values[4] or (values[0] + values[1]))
+
+
+_MODEL_CREDIT_TREND_DAYS = (7, 14, 30)
+_USAGE_BOARD_RANGES = ("today", "d3", "week", "month", "d30", "all", "custom")
+_model_credit_trend_lock = threading.Lock()
+_model_credit_trend_state = {}
+_model_credit_window_state = {}
+
+
+def _advance_model_credit_buckets(state, inputs, log_key, since, until, recent=False):
+    # The recent index moves forward at midnight. An exact query resumes only
+    # when both bounds match, because a partial day cannot be recovered by day sums.
+    fingerprint = (inputs, None if recent else (since, until))
+    if (state.get("fingerprint") != fingerprint or (recent and since < state["since"])
+            or not _log_resume_ok(state, log_key)):
+        state.clear()
+        state.update(fingerprint=fingerprint, offset=0, tail=b"", key=log_key,
+                     buckets={}, max_at=0)
+    buckets = state["buckets"]
+    if recent:
+        floor = _local_day_key(since)
+        for day in [day for day in buckets if day < floor]:
+            del buckets[day]
+
+    def fold(row):
+        at, model = row.get("at"), row.get("model")
+        if not isinstance(at, (int, float)) or not math.isfinite(at):
+            return
+        if ((since is not None and at < since) or (until is not None and at > until)
+                or not isinstance(model, str) or not model):
+            return
+        values = _analytics_row_values(row)
+        try:
+            tokens = _model_credit_sample_tokens(row, row_outcome(row), values)
+            if not tokens or not math.isfinite(tokens):
+                return
+            day = _local_day_key(at)
+        except (TypeError, ValueError, OverflowError, OSError):
+            return
+        bucket = buckets.setdefault(day, {})
+        key = row_realm(row), model
+        old_tokens, old_credits, count = bucket.get(key, (0, 0, 0))
+        bucket[key] = old_tokens + tokens, old_credits + values[5], count + 1
+        state["max_at"] = max(state["max_at"], at)
+
+    offset, error = _scan_usage_from(
+        state["offset"], fold,
+        skip_raw=lambda raw: _line_outside_window_bytes(raw, since, until),
+        bounds=(since, until))
+    if error is not None:
+        state.clear()
+        raise error
+    state.update(offset=offset, tail=_log_tail_signature(offset), key=log_key, since=since)
+    return buckets
+
+
+def model_credit_trend(realm, days=None, *, since=None, until=None, rolling=False):
+    """Share daily aggregates for recent presets and honor exact custom cutoffs."""
+    now = time.time()
+    if days is not None:
+        since = _local_midnight(now, days_back=days - 1)
+    first = _local_day_key(since) if since is not None else None
+    last = _local_day_key(until if until is not None else now)
+    recent_floor = _local_midnight(now, days_back=31)
+    with _model_credit_trend_lock:
+        inputs = (USAGE_LOG, _realm_inputs(), wb_time.enabled(), time.tzname)
+        log_key = _usage_log_key()
+        recent = _model_credit_trend_state
+        exact = _model_credit_window_state
+        if since is not None and since >= recent_floor and (until is None or rolling):
+            buckets = _advance_model_credit_buckets(recent, inputs, log_key, recent_floor,
+                                                     None, recent=True)
+            if until is not None and recent["max_at"] > until:
+                buckets = _advance_model_credit_buckets(exact, inputs, log_key, since, until)
+            elif since != _local_midnight(since):
+                # Only the first day's boundary is partial for an open or rolling range.
+                edge = _advance_model_credit_buckets(
+                    {}, inputs, log_key, since, _local_midnight(since, days_back=-1))
+                buckets = {**buckets, first: edge.get(first, {})}
+        else:
+            buckets = _advance_model_credit_buckets(exact, inputs, log_key, since, until)
+
+        by_model, observed = {}, set()
+        for day, entries in sorted(buckets.items()):
+            if (first is not None and day < first) or day > last:
+                continue
+            for (sample_realm, model), (tokens, credits, count) in entries.items():
+                if sample_realm == realm:
+                    observed.add(day)
+                    by_model.setdefault(model, []).append({
+                        "date": day, "tokens": tokens, "credits": credits, "samples": count,
+                        "credits_per_100m_tokens": credits / tokens * 100_000_000,
+                    })
+    if first is None:
+        first = min(observed, default=last)
+    start_date = date.fromisoformat(first)
+    span = (date.fromisoformat(last) - start_date).days
+    if 0 <= span <= 366:
+        dates = [(start_date + timedelta(days=offset)).isoformat() for offset in range(span + 1)]
+    else:
+        dates = sorted(observed | {first, last}) if span > 366 else []
+    models = sorted(by_model.items(), key=lambda item: (
+        -sum(point["tokens"] for point in item[1]), item[0]))
+    return {"dates": dates, "models": [{"model": name, "points": points}
+                                       for name, points in models]}
+
+
 # Rows the per-key table folds traffic into when no real key id applies.
 # `before` and `anon` are told apart by whether the row carries a `key` field
 # at all: rows written before this feature existed have none, and their number
@@ -8869,12 +8992,7 @@ def _fold_usage_analytics(row, realm, maps, half, pricing_on=None, also=None,
     _priced_note(priced, row, cost, pricing)
     cost_cny = cost["cny"] if cost["known"] else 0.0
     vals = _analytics_row_values(row)
-    # Zero also means "credit missing" in legacy rows. Pair tokens and credits
-    # only on completed text requests with an actual positive charge.
-    sample_tokens = 0
-    if (not is_err and (row.get("kind") or "chat") == "chat"
-            and vals[5] > 0 and math.isfinite(vals[5])):
-        sample_tokens = max(0, vals[4] or (vals[0] + vals[1]))
+    sample_tokens = _model_credit_sample_tokens(row, outcome, vals)
     acct_uid = row.get("account") or "(unattributed)"
     m_id = row.get("model") or "(unknown)"
     # A row written before this feature existed has no `key` field at all; a
@@ -11240,10 +11358,7 @@ def _build_usage_board(key, matrix, stop, progress):
     if stop.is_set():
         return None, None
     now = time.time()
-    if period in ("d3", "d30"):
-        lo, hi = now - (3 if period == "d3" else 30) * 86400, now
-    else:
-        lo, hi = range_window(period, since, until)
+    lo, hi = _usage_board_window(period, since, until, now)
     shi = now if hi is None else hi
     slo = lo if lo is not None else _local_midnight(now, 365) if period == "all" else shi - 86400
     span = shi - slo
@@ -24203,6 +24318,7 @@ class Handler(BaseHTTPRequestHandler):
         is_text_route = path in (
             "/v1/models", "/models", "/v1/balance-summary",
             "/usage", "/v1/usage", "/usage/recent", "/usage/analytics",
+            "/usage/model-credit-trend",
             "/usage/by-account", "/usage/remaining", "/usage/perf",
             "/usage/timeseries", "/usage/board", "/activity/history",
         )
@@ -24282,6 +24398,8 @@ class Handler(BaseHTTPRequestHandler):
             return self._get_accounts_login_poll(query)
         if path == "/usage/analytics":
             return self._get_usage_analytics(query)
+        if path == "/usage/model-credit-trend":
+            return self._get_model_credit_trend(query)
         if path == "/usage/board":
             return self._get_usage_board(query)
         if path == "/usage/by-account":
@@ -25285,13 +25403,43 @@ class Handler(BaseHTTPRequestHandler):
             lambda: usage_analytics_etag(realm=req_realm, range=req_range,
                                          since=req_since, until=req_until))
 
+    def _get_model_credit_trend(self, query):
+        if not self._authorized():
+            return
+        realm = (query.get("realm") or [CURRENT_REALM])[0]
+        period, since, until = range_query(query)
+        try:
+            if realm not in ("intl", "cn", "codearts"):
+                raise ValueError
+            if period is None:
+                days = int((query.get("days") or ["14"])[0])
+                if days not in _MODEL_CREDIT_TREND_DAYS:
+                    raise ValueError
+                bounds = {"days": days}
+            else:
+                if period not in _USAGE_BOARD_RANGES:
+                    raise ValueError
+                lo, hi = _usage_board_window(period, since, until, time.time())
+                for value in (lo, hi):
+                    if value is not None:
+                        date.fromisoformat(wb_time.day_key(value))
+                bounds = {"since": lo, "until": hi, "rolling": period in ("d3", "d30")}
+        except (ValueError, OverflowError, OSError):
+            return self._error(400, "Invalid credit trend range or realm", "invalid_request_error")
+        try:
+            result = model_credit_trend(realm, **bounds)
+        except Exception as exc:
+            log("model credit trend read failed: %s" % type(exc).__name__, level="WARN")
+            return self._error(500, "Could not read model credit trend", "server_error")
+        return self._json_panel(200, result)
+
     def _get_usage_board(self, query):
         if not self._authorized():
             return
         if USAGE_BOARD is None:
             return self._error(503, "Usage dashboard is starting", "server_error")
         period, since, until = range_query(query)
-        period = period if period in ("today", "d3", "week", "month", "d30", "all", "custom") else "today"
+        period = period if period in _USAGE_BOARD_RANGES else "today"
         if period != "custom":
             since = until = None
         else:

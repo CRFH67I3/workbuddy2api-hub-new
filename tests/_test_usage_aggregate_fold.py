@@ -26,6 +26,7 @@ import sys
 import tempfile
 import time
 import unittest
+from unittest.mock import patch
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
@@ -33,6 +34,7 @@ import wb_pricing
 import wb_proxy as P
 import wb_settings
 import wb_time
+import wb_usage_io
 
 T0 = 1791000000.0
 MODEL_A = "fold-model-a"          # 走策略分支（行上带 cost_policy）
@@ -387,6 +389,76 @@ class AggregateMatchesPerRowCostingTests(AggregateHarness):
         self.assertEqual(sample(MODEL_A, "all_time"), (5_190_100, 24.24, 2))
         self.assertEqual(sample(MODEL_B, "window"), (400, 2, 1))
         self.assertGreater(models[MODEL_A]["window"]["credit"], 22.74)
+
+    def test_daily_model_credit_trend_pairs_tokens_and_charges_across_archives(self):
+        now = time.time()
+        old = wb_time.midnight(now, 2) + 1
+        yesterday = wb_time.midnight(now, 1) + 1
+        today = wb_time.midnight(now) + 1
+        rows = [
+            _row(old, MODEL_A, ACCT_A, 4_970_000, 220_000, credit=22.74),
+            _row(old + 1, MODEL_A, ACCT_A, 800_000, 10_000, credit=7.26),
+            _row(yesterday, MODEL_A, ACCT_A, 900_000, 10),
+            _row(yesterday + 1, MODEL_A, ACCT_A, 90, 10, outcome="failed", credit=30),
+            dict(_row(yesterday + 2, MODEL_A, ACCT_A, 90, 10, credit=20), kind="tts"),
+            dict(_row(old, MODEL_A, ACCT_A, 90_000, 10_000, credit=2), realm="cn"),
+            _row(wb_time.midnight(now, 30), MODEL_B, ACCT_A, 90, 10, credit=9),
+        ]
+        with open(self.log_path, "w", encoding="utf-8") as handle:
+            handle.writelines(json.dumps(row) + "\n" for row in rows)
+        self.assertTrue(wb_usage_io.rotate(self.log_path, 1))
+
+        intl = P.model_credit_trend("intl", 7)
+        self.assertEqual(len(intl["dates"]), 7)
+        self.assertIn(wb_time.day_key(yesterday), intl["dates"])
+        sample, = intl["models"][0]["points"]
+        self.assertEqual(intl["models"][0]["model"], MODEL_A)
+        self.assertEqual(sample["date"], wb_time.day_key(old))
+        self.assertEqual((sample["tokens"], sample["credits"], sample["samples"]),
+                         (6_000_000, 30.0, 2))
+        self.assertAlmostEqual(sample["credits_per_100m_tokens"], 500)
+        cn = P.model_credit_trend("cn", 30)
+        self.assertAlmostEqual(cn["models"][0]["points"][0]["credits_per_100m_tokens"], 2000)
+
+        with open(self.log_path, "a", encoding="utf-8") as handle:
+            row = dict(_row(today, MODEL_A, ACCT_A, 900, 100, credit=2), total_tokens=0)
+            handle.write(json.dumps(row) + "\n")
+        with patch.object(P, "_scan_usage_from", wraps=P._scan_usage_from) as scan:
+            points = P.model_credit_trend("intl", 14)["models"][0]["points"]
+            self.assertGreater(scan.call_args.args[0], 0)
+        first, latest = points
+        self.assertEqual(first, sample)
+        self.assertEqual(latest["tokens"], 1000)
+        self.assertEqual(latest["date"], wb_time.day_key(today))
+
+    def test_model_credit_trend_honors_shared_ranges_and_partial_days(self):
+        today = wb_time.midnight()
+        now = today + 12 * 3600
+        since, until = P._usage_board_window("d3", None, None, now)
+        old = wb_time.midnight(now, 400) + 1
+        rows = [
+            _row(old, MODEL_A, ACCT_A, 90, 10, credit=1),
+            _row(since - 1, MODEL_A, ACCT_A, 90, 10, credit=3),
+            _row(since, MODEL_A, ACCT_A, 90, 10, credit=5),
+            _row(since + 1, MODEL_A, ACCT_A, 90, 10, credit=7),
+            _row(today + 1, MODEL_A, ACCT_A, 90, 10, credit=11),
+        ]
+        with open(self.log_path, "w", encoding="utf-8") as handle:
+            handle.writelines(json.dumps(row) + "\n" for row in rows)
+        with patch.object(P.time, "time", return_value=now):
+            result = P.model_credit_trend("intl", since=since, until=until, rolling=True)
+            self.assertEqual(result["dates"][0], wb_time.day_key(since))
+            self.assertEqual(result["dates"][-1], wb_time.day_key(today))
+            self.assertEqual([p["credits"] for p in result["models"][0]["points"]], [12, 11])
+
+            exact = P.model_credit_trend("intl", since=since, until=since)
+            self.assertEqual(exact["dates"], [wb_time.day_key(since)])
+            self.assertEqual(exact["models"][0]["points"][0]["credits"], 5)
+
+            history = P.model_credit_trend("intl")
+            self.assertEqual(history["dates"][0], wb_time.day_key(old))
+            self.assertEqual(history["dates"][-1], wb_time.day_key(today))
+            self.assertEqual([p["credits"] for p in history["models"][0]["points"]], [1, 15, 11])
 
     def test_the_model_distribution_keeps_the_successful_only_rule(self):
         # 模型分布（账号行的 window_models / all_models）只统计成功请求：失败的

@@ -1519,6 +1519,19 @@ button.page-nav-top:hover{background:var(--panel2);border-color:var(--accent);co
 
 #pageAnalytics .chartbox{position:relative}
 #pageAnalytics canvas.series{width:100%;display:block}
+#pageAnalytics[data-next-analytics-active="credit-trend"] :is(#pageSub,#usageBoardStatus){display:none!important}
+html[data-ui="next"] #pageAnalytics[data-next-analytics-active="credit-trend"] #kpis{display:none!important}
+#pageAnalytics #modelCreditTrend .phead{flex-wrap:wrap;gap:10px}
+#pageAnalytics .credit-trend-controls{display:flex;align-items:center;gap:10px;flex-wrap:wrap;margin-left:auto}
+#pageAnalytics .credit-trend-controls label{display:flex;align-items:center;gap:6px;color:var(--dim)}
+#pageAnalytics .credit-trend-controls select{max-width:min(240px,64vw)}
+#pageAnalytics canvas.credit-trend{width:100%;height:clamp(190px,26vw,280px);display:block}
+#pageAnalytics .credit-trend-table{overflow:auto;max-height:370px;margin-top:14px}
+#pageAnalytics .credit-trend-table th{position:sticky;top:0;z-index:1}
+@media (max-width:620px){
+  #pageAnalytics .credit-trend-controls{width:100%;margin-left:0}
+  #pageAnalytics .credit-trend-controls select{min-height:36px}
+}
 #pageAnalytics .tooltip{
   position:fixed;pointer-events:none;z-index:60;opacity:0;transition:opacity .1s ease;
   background:var(--panel);border:1px solid var(--line2);border-radius:10px;
@@ -3765,10 +3778,16 @@ if(!window.__NEXT_UI__ && defaultConsoleLayout) {
     '备份状态暂不可用。': 'Backup status is currently unavailable.',
     '重启时将用备份替换当前数据。恢复后可能需要使用备份中的面板密码。确定安排恢复？': 'The backup will replace the current data on restart. You may need the panel password in the backup. Schedule restore?',
     '积分换算': 'Credit conversion',
+    '积分 / 100M Token': 'Credits / 100M tokens',
+    '每日积分换算': 'Daily credit conversion',
+    '样本 Token': 'Sample tokens',
+    '实际扣分': 'Credits charged',
+    '读取积分换算失败，请刷新重试。': 'Could not load credit conversion. Refresh to retry.',
     '积分 / 百万 Token': 'credits / 1M tokens',
     'Token / 积分': 'tokens / credit',
     '扣分样本': 'charged requests',
     '按当前区间内同时记录 Token 和实际扣分的成功对话估算。缓存命中和输入输出比例都会影响结果。': 'Estimated from successful chats in the current range that recorded both tokens and a credit charge. Cache hits and the mix of input and output affect the result.',
+    '每天用实际扣分除以同批样本的 Token，再乘以 1 亿。仅统计成功且有扣分记录的对话，缺样本的日期留空。': 'Each day, divide the credits charged by the tokens in the same samples, then multiply by 100 million. Only successful chats with a recorded charge count. Days without samples are left blank.',
     '暂无扣分样本': 'No charged samples',
     '消耗积分 (全出口)': 'Credits spent (all exits)',
     '消费倍率': 'Rate',
@@ -4252,10 +4271,16 @@ if(!window.__NEXT_UI__ && defaultConsoleLayout) {
     "今日已更新，累计与历史计算中": "今日已更新，累計與歷史計算中",
     "正在后台计算用量": "正在背景計算用量",
     "积分换算": "積分換算",
+    "积分 / 100M Token": "積分 / 100M Token",
+    "每日积分换算": "每日積分換算",
+    "样本 Token": "樣本 Token",
+    "实际扣分": "實際扣分",
+    "读取积分换算失败，请刷新重试。": "讀取積分換算失敗，請重新整理後再試。",
     "积分 / 百万 Token": "積分 / 百萬 Token",
     "Token / 积分": "Token / 積分",
     "扣分样本": "扣分樣本",
     "按当前区间内同时记录 Token 和实际扣分的成功对话估算。缓存命中和输入输出比例都会影响结果。": "按目前區間內同時記錄 Token 和實際扣分的成功對話估算。快取命中和輸入輸出比例都會影響結果。",
+    "每天用实际扣分除以同批样本的 Token，再乘以 1 亿。仅统计成功且有扣分记录的对话，缺样本的日期留空。": "每天用實際扣分除以同批樣本的 Token，再乘以 1 億。僅統計成功且有扣分記錄的對話，缺少樣本的日期留白。",
     "暂无扣分样本": "暫無扣分樣本",
     "统计更新于": "統計更新於",
     "数据备份与恢复": "資料備份與還原",
@@ -10195,6 +10220,33 @@ html:not([data-ui="next"]) .settings-cat-bar{
       </div>
     </section>
   </div>
+
+  <section id="modelCreditTrend" class="panel" aria-labelledby="modelCreditTrendTitle" hidden>
+    <div class="phead">
+      <h2 id="modelCreditTrendTitle">每日积分换算</h2>
+      <div class="credit-trend-controls">
+        <label><span>模型</span><select id="creditTrendModel" disabled></select></label>
+      </div>
+    </div>
+    <div class="pbody">
+      <p class="pagesub">每天用实际扣分除以同批样本的 Token，再乘以 1 亿。仅统计成功且有扣分记录的对话，缺样本的日期留空。</p>
+      <div id="creditTrendStatus" class="pagesub" role="status"></div>
+      <div id="creditTrendData" hidden>
+        <div class="pagesub">积分 / 100M Token</div>
+        <canvas id="creditTrendCanvas" class="credit-trend" aria-hidden="true"></canvas>
+        <div class="credit-trend-table">
+          <table class="dim" id="creditTrendTable">
+            <thead><tr>
+              <th scope="col">日期</th><th scope="col" class="num">积分 / 100M Token</th>
+              <th scope="col" class="num">实际扣分</th><th scope="col" class="num">样本 Token</th>
+              <th scope="col" class="num">扣分样本</th>
+            </tr></thead>
+            <tbody id="creditTrendRows"></tbody>
+          </table>
+        </div>
+      </div>
+    </div>
+  </section>
 
   <!-- ====================== ④ 用量明细 ====================== -->
   <section class="panel">
@@ -27637,6 +27689,7 @@ if(typeof MutationObserver !== 'undefined'){
   new MutationObserver(() => {
     if (state.series) drawSeries();
     drawSparks();
+    drawCreditTrend();
     if (state.heat) buildHeatGrid(state.heat);
   }).observe(document.documentElement, {attributes: true, attributeFilter: ['data-theme']});
 }
@@ -28044,6 +28097,144 @@ function buildHeatGrid(heat){
   grid.onmouseleave = () => { tip.style.opacity = 0; };
 }
 
+/* ---------------- 每日积分换算 ---------------- */
+const creditTrendPanel = $('modelCreditTrend');
+const creditTrendModel = $('creditTrendModel');
+let creditTrendRequest;
+let creditTrendResult;
+let creditTrendRows = [];
+
+function formatTrendNumber(number){
+  return number.toLocaleString(undefined, {maximumSignificantDigits: 6});
+}
+
+function drawCreditTrend(){
+  if(!creditTrendRows.length || !creditTrendPanel || creditTrendPanel.hidden) return;
+  const canvas = $('creditTrendCanvas');
+  const width = canvas.clientWidth, height = canvas.clientHeight;
+  if(!width || !height) return;
+  const dpr = window.devicePixelRatio || 1;
+  canvas.width = width * dpr;
+  canvas.height = height * dpr;
+  const ctx = canvas.getContext('2d');
+  ctx.scale(dpr, dpr);
+  const values = creditTrendRows.map(row => row.point?.credits_per_100m_tokens ?? null);
+  const max = Math.max(...values) * 1.05;
+  const dayMs = 86400000;
+  const days = creditTrendRows.map(row => Date.parse(row.date + 'T00:00:00Z') / dayMs);
+  const start = days[0], span = days[days.length - 1] - start;
+  const left = 62, right = width - (span > 366 ? 40 : 20), top = 14, bottom = height - 26;
+  const x = day => left + (span ? (day - start) / span : .5) * (right - left);
+  const y = value => bottom - value / max * (bottom - top);
+  ctx.font = '11px system-ui, sans-serif';
+  ctx.fillStyle = seriesColor('--dim');
+  ctx.strokeStyle = seriesColor('--line');
+  ctx.textAlign = 'right';
+  ctx.textBaseline = 'middle';
+  for(let tick = 0; tick <= 4; tick++){
+    const value = max * tick / 4;
+    const py = y(value);
+    ctx.beginPath();
+    ctx.moveTo(left, py);
+    ctx.lineTo(right, py);
+    ctx.stroke();
+    ctx.fillText(Number(value.toPrecision(3)).toLocaleString(), left - 8, py, left - 10);
+  }
+  ctx.textAlign = 'center';
+  const labels = Math.min(span, Math.max(1, Math.floor((right - left) / 69)));
+  for(let tick = 0; tick <= labels; tick++){
+    const day = labels ? start + Math.round(tick * span / labels) : start;
+    const label = new Date(day * dayMs).toISOString().slice(span > 366 ? 0 : 5, 10);
+    ctx.fillText(label, x(day), height - 10);
+  }
+  ctx.strokeStyle = ctx.fillStyle = seriesColor('--chart-line');
+  ctx.lineWidth = 2;
+  ctx.beginPath();
+  values.forEach((value, index) => {
+    if(value === null) return;
+    if(index === 0 || values[index - 1] === null || days[index] - days[index - 1] > 1){
+      ctx.moveTo(x(days[index]), y(value));
+    }else{
+      ctx.lineTo(x(days[index]), y(value));
+    }
+  });
+  ctx.stroke();
+  values.forEach((value, index) => {
+    if(value === null) return;
+    ctx.beginPath();
+    ctx.arc(x(days[index]), y(value), 3.5, 0, Math.PI * 2);
+    ctx.fill();
+  });
+}
+
+function renderCreditTrend(){
+  if(!creditTrendResult) return;
+  const selected = creditTrendResult.models.find(item => item.model === creditTrendModel.value);
+  const points = new Map((selected?.points || []).map(point => [point.date, point]));
+  creditTrendRows = selected ? creditTrendResult.dates.map(date => ({date, point:points.get(date)})) : [];
+  $('creditTrendData').hidden = !selected;
+  $('creditTrendStatus').textContent = selected ? '' : '暂无扣分样本';
+  const fragment = document.createDocumentFragment();
+  for(const {date, point} of [...creditTrendRows].reverse()){
+    const row = document.createElement('tr');
+    row.insertCell().textContent = date;
+    const cells = point
+      ? [formatTrendNumber(point.credits_per_100m_tokens), formatTrendNumber(point.credits),
+         fullNum(point.tokens), fullNum(point.samples)]
+      : ['—', '—', '—', '—'];
+    for(const value of cells){
+      const cell = row.insertCell();
+      cell.className = 'num';
+      cell.textContent = value;
+    }
+    fragment.appendChild(row);
+  }
+  $('creditTrendRows').replaceChildren(fragment);
+  drawCreditTrend();
+}
+
+async function loadModelCreditTrend(force = false){
+  if(!creditTrendPanel || creditTrendPanel.hidden || currentMainTab !== 'analytics'
+      || document.hidden || GATEWAY_DOWN) return;
+  const query = usageBoardQuery();
+  query.set('realm', window.VIEW_REALM || 'intl');
+  const key = query.toString();
+  const change = key !== creditTrendRequest?.key;
+  if(!change && (creditTrendRequest.loading || (!force && Date.now() - creditTrendRequest.at < 30000))) return;
+  const request = {key, loading:true, at:0};
+  creditTrendRequest = request;
+  if(change || force){
+    $('creditTrendStatus').textContent = '加载中…';
+    if(change){
+      $('creditTrendData').hidden = true;
+      creditTrendModel.disabled = true;
+    }
+  }
+  try{
+    const result = await api('/usage/model-credit-trend?' + query, {});
+    if(request !== creditTrendRequest) return;
+    creditTrendResult = result;
+    const previous = creditTrendModel.value;
+    const options = result.models.map(item => new Option(item.model, item.model));
+    creditTrendModel.replaceChildren(...options);
+    if(result.models.some(item => item.model === previous)) creditTrendModel.value = previous;
+    creditTrendModel.disabled = !options.length;
+    renderCreditTrend();
+  }catch(error){
+    if(request === creditTrendRequest){
+      $('creditTrendStatus').textContent = '读取积分换算失败，请刷新重试。';
+    }
+  }finally{
+    request.loading = false;
+    request.at = Date.now();
+  }
+}
+
+function reloadUsageSelection(force = false){
+  if(creditTrendPanel && !creditTrendPanel.hidden) return loadModelCreditTrend(force);
+  return loadRange(false, force);
+}
+
 /* ---------------- 用量明细（维度切换） ---------------- */
 const creditRatioTip = '按当前区间内同时记录 Token 和实际扣分的成功对话估算。缓存命中和输入输出比例都会影响结果。';
 function renderCreditRatio(sample){
@@ -28360,10 +28551,13 @@ $('rangeSeg').addEventListener('click', ev => {
   // 新区间的数字还没到：先把页头的旧读数清成占位，别让「全部」标题下面继续挂着本月的
   // 数字（那一段是页头最长的一行，误读代价最大）。取回后 renderKpis() 会重新写满。
   $('pageSub').textContent = '—';
-  loadRange();
+  reloadUsageSelection();
 });
-$('rangeCustomBox').addEventListener('change', () => loadRange(false));
-$('usageBoardRefresh').addEventListener('click', () => loadRange(false, true));
+$('rangeCustomBox').addEventListener('change', () => reloadUsageSelection());
+$('usageBoardRefresh').addEventListener('click', () => reloadUsageSelection(true));
+if(creditTrendPanel){
+  creditTrendModel.addEventListener('change', renderCreditTrend);
+}
 $('metricSeg').addEventListener('click', ev => {
   const btn = ev.target.closest('button'); if (!btn) return;
   [...$('metricSeg').children].forEach(b => b.classList.toggle('on', b === btn));
@@ -28429,7 +28623,7 @@ if(dimColumnsBtn && dimColumnsMenu){
   });
 }
 renderDimColumnsMenu();
-window.addEventListener('resize', () => { drawSeries(); drawSparks(); });
+window.addEventListener('resize', () => { drawSeries(); drawSparks(); drawCreditTrend(); });
 
 /* 数字悬停：复用面板全局 [data-tip] 气泡（ensureHoverTip 的委托监听），
    本页的 numSpan/data-tip 元素自动生效。 */
@@ -28457,6 +28651,10 @@ function syncOldRange(){
    ============================================================ */
 function wbaTick(){
   if(currentMainTab !== 'analytics' || document.hidden) return;
+  if(creditTrendPanel && !creditTrendPanel.hidden){
+    loadModelCreditTrend();
+    return;
+  }
   loadRange(true);
   if(!boardRecentInFlight && Date.now() - boardRecentAt >= 5000){
     boardRecentAt = Date.now();
@@ -28471,6 +28669,7 @@ function wbaTick(){
   }
 }
 window.loadAnalytics = wbaTick;
+window.loadModelCreditTrend = loadModelCreditTrend;
 window.loadAnalyticsMatrix = function(){};
 window.wbaLoad = wbaTick;
 window.wbaRenderCost = function(){ renderKpis(); renderDim(); };
@@ -28478,7 +28677,7 @@ window.wbaRenderCost = function(){ renderKpis(); renderDim(); };
    禁排名单，避免表头被挂上排序箭头、破坏紧凑版式。剩余用量 / 积分扣减 / 积分
    获取三张表沿用原版的排序接线（自带 id 且已登记），不在此列。 */
 if (typeof SORT_DENY_TABLES !== 'undefined' && SORT_DENY_TABLES && SORT_DENY_TABLES.add){
-  ['dimTable', 'foldPerf'].forEach(function(id){ SORT_DENY_TABLES.add(id); });
+  ['dimTable', 'foldPerf', 'creditTrendTable'].forEach(function(id){ SORT_DENY_TABLES.add(id); });
 }
 
 })();
@@ -30548,6 +30747,7 @@ if (typeof SORT_DENY_TABLES !== 'undefined' && SORT_DENY_TABLES && SORT_DENY_TAB
     return [
       { key: 'trend', title: '趋势与分布', blocks: [main], details: [] },
       { key: 'usage', title: '用量明细', blocks: [dimPanel], details: [] },
+      { key: 'credit-trend', title: '积分换算', blocks: [q(page, '#modelCreditTrend')], details: [] },
       { key: 'remaining', title: '剩余额度', blocks: [], details: [remaining] },
       { key: 'credits', title: '积分历史', blocks: [], details: [credits, grants] },
       { key: 'performance', title: '性能与热力图', blocks: [historyPanel], details: performance }
@@ -30564,6 +30764,7 @@ if (typeof SORT_DENY_TABLES !== 'undefined' && SORT_DENY_TABLES && SORT_DENY_TAB
       key = groups[0].key;
       current = groups[0];
     }
+    var leavingCreditTrend = analyticsActive === 'credit-trend' && key !== analyticsActive;
     analyticsActive = key;
     groups.forEach(function(group){
       var on = group.key === key;
@@ -30586,6 +30787,11 @@ if (typeof SORT_DENY_TABLES !== 'undefined' && SORT_DENY_TABLES && SORT_DENY_TAB
     }
     syncTabs(q(page, '#nextAnalyticsTabs'), key);
     remember(page, 'data-next-analytics-active', ANALYTICS_TAB_KEY, key);
+    if(key === 'credit-trend' && typeof window.loadModelCreditTrend === 'function'){
+      window.loadModelCreditTrend();
+    }else if(leavingCreditTrend && typeof window.loadAnalytics === 'function'){
+      window.loadAnalytics();
+    }
     dispatchResizeSoon();
   }
 
