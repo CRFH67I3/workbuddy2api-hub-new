@@ -18197,6 +18197,35 @@ def account_inflight_snapshot():
 #: 让并发请求一起变慢（这才是「一次短暂的全局退避」）。
 EGRESS_SLEEP_MAX = 5.0
 
+# ---------------------------------------------------------------- 429 观测
+# 最近一小时的 429 事件（时间戳, uid 前 8 位）。/health 用它回答「近 10 分钟
+# 有没有被上游限流」——只做聚合，不带账号身份。
+_RATE_LIMIT_EVENTS = []
+_RATE_LIMIT_LOCK = threading.Lock()
+
+
+def note_rate_limited(uid=""):
+    """Record one upstream 429 for the rolling /health summary."""
+    now = time.time()
+    with _RATE_LIMIT_LOCK:
+        _RATE_LIMIT_EVENTS.append((now, str(uid or "")[:8]))
+        cutoff = now - 3600.0
+        while _RATE_LIMIT_EVENTS and _RATE_LIMIT_EVENTS[0][0] < cutoff:
+            _RATE_LIMIT_EVENTS.pop(0)
+
+
+def rate_limited_summary(seconds=600.0):
+    """{count, window_seconds, last_at} for the trailing window."""
+    now = time.time()
+    cutoff = now - float(seconds)
+    with _RATE_LIMIT_LOCK:
+        count = sum(1 for stamp, _uid in _RATE_LIMIT_EVENTS if stamp >= cutoff)
+        last = _RATE_LIMIT_EVENTS[-1][0] if _RATE_LIMIT_EVENTS else None
+    return {"window_seconds": int(seconds), "count": count,
+            "last_at": (wb_time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(last))
+                        if last is not None else None)}
+
+
 #: 固定账号（/u/<ref>/ 路由、流式中断原地重连）在名额占满时最多等这么久。
 #: 固定账号没法「换一个」，所以只能等；但这个等待必须有界，否则一个卡住的
 #: 流会把同账号的后续请求全部拖死。
@@ -19864,6 +19893,7 @@ def open_upstream(payload, session_key=None, target_realm=None, prebuilt_body=No
                         last_error = exc
                         continue
                     if rate_limit_is_account_level(detail, reset_at):
+                        note_rate_limited(account.uid)
                         wait = account.note_soft_rate("HTTP 429 (account soft rate)")
                         log("account %s soft-rate limited (%r), cooling %.0fs (streak %d)"
                             % (account.uid[:8], credential_scope_phrase(detail), wait,
@@ -19882,12 +19912,14 @@ def open_upstream(payload, session_key=None, target_realm=None, prebuilt_body=No
                     # same 60s on one model, with no streak at all.
                     wait = max(1.0, reset_at - time.time()) if reset_at else 60.0
                     if reset_at is None and rate_limit_is_soft_shape(detail):
+                        note_rate_limited(account.uid)
                         wait = account.note_unscoped_rate(model)
                         log("account %s: unscoped 429, parking '%s' for %.0fs "
                             "(unscoped streak %d)"
                             % (account.uid[:8], model, wait, account.unscoped_streak))
                     # Model-scoped: only this model is throttled for this account,
                     # so sibling models stay serviceable on the same credential.
+                    note_rate_limited(account.uid)
                     account.note_error("HTTP 429 (model throttled)", model=model, until=reset_at,
                                        cooldown=wait, detail=detail)
                     # 除了记冷却，还要把重置时刻交给后台探针：到点主动发一个最小
@@ -20483,6 +20515,43 @@ def pool_unavailable_detail(realm, model=None, allowed_accounts=None):
     if not reasons:
         return ""
     return "；各账号：%s" % "，".join(reasons)
+
+
+def expiring_priority_snapshot(include_accounts=False):
+    """What the expiring-credits preference sees right now.
+
+    The public part is aggregate on purpose: /health is also used by
+    unauthenticated launchers, so per-account rows (masked uid, hours left,
+    remaining credits, weight) are only attached for an authorised caller.
+    """
+    out = {"window_days": 0, "accounts_in_window": 0, "soonest_hours": None}
+    try:
+        out["window_days"] = wb_settings.expiring_window_days(ACCOUNTS_DIR)
+    except Exception:
+        pass
+    pool = POOL
+    if not pool:
+        return out
+    rows = []
+    try:
+        for account in pool.accounts:
+            info = account.soonest_expiring_info()
+            if not info or not account.in_expiring_window():
+                continue
+            seconds, remain = info
+            rows.append({"uid": account.uid[:8],
+                         "hours": round(seconds / 3600.0, 2),
+                         "remain": round(float(remain), 2),
+                         "weight": pool._expiry_weight(account)})
+    except Exception as exc:
+        out["error"] = str(exc)[:200]
+    rows.sort(key=lambda row: row["hours"])
+    out["accounts_in_window"] = len(rows)
+    if rows:
+        out["soonest_hours"] = rows[0]["hours"]
+    if include_accounts:
+        out["accounts"] = rows
+    return out
 
 
 def pool_readiness(pool=None, realm=None):
@@ -25385,6 +25454,9 @@ class Handler(BaseHTTPRequestHandler):
         if _MEDIA_TASKS is not None:
             # 只有任务表真的被创建过才报（否则 health 会顺带建目录、起线程）。
             info["media"]["tasks"] = _MEDIA_TASKS.stats()
+        info["expiring_priority"] = expiring_priority_snapshot(
+            include_accounts=self._key_ok())
+        info["rate_limited_10m"] = rate_limited_summary(600)
         if self._key_ok():
             info.update({
                 "uid": rep.uid if rep else None,
@@ -28386,7 +28458,7 @@ class Handler(BaseHTTPRequestHandler):
                 # One pass refreshes all three: a limit edit is rare, and the
                 # guards publish from the same fold anyway.
                 apply_daily_guards(refresh=True)
-            if "expiring_window_days" in touched and POOL:
+            if any(k in touched for k in ("expiring_window_days", "expiring_share_cap")) and POOL:
                 POOL.apply_expiring_window()
 
         if "pricing_enabled" in payload:
