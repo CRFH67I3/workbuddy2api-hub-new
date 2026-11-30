@@ -1,3 +1,11 @@
+## v2.3.5
+
+- **「临期积分优先」深度加固（PR #57）**：
+  - **实时到期口径与快照指纹缓存**：改用 `expire_time`（UTC+8）按选号当下时刻实时计算剩余秒数，消除快照 `days_left` 0.1 天取整与最长 12h 滞后导致的权重并列问题；老数据缺 `expire_time` 时按 `updated_at + days_left` 推导绝对到期时间；解析结果按 `(updated_at, 包数, remain, used)` 指纹缓存（只对 `status==0` 或缺失状态字段的有效包参与判定，已用尽/作废包不再参与）。
+  - **权重曲线、缓冲带与 60s 份额上限**：权重改为 `sqrt(窗口秒数 / 剩余秒数) × (1 + log10(1 + 剩余量))`（上限 100），明显拉开临期阶梯同时保留同日余量区分度；窗口外新增 uid 派生 10%~20%（均值 15%）线性淡入缓冲带（权重由 2 线性降至 1）平滑边界；新增分版本 `expiring_share_cap`（默认 70%，0=不限）限制单账号 60 秒内在临期层的最高占比，防集中打满单号 `429`。
+  - **面板徽章与 `/health` 可观测性**：账号表临期徽章改由后端实时 `expiringSeconds` / `expiringWindowDays` 驱动并在悬停提示展示剩余小时数；`/health` 新增 `expiring_priority`（鉴权后附各账号剩余小时与权重）与 `rate_limited_10m`（近 10 分钟 `429` 计数）；新增 [`tests/_test_expiring_live.py`](../tests/_test_expiring_live.py)（20 项用例）。
+- **全量测试**：**336 个套件：254 个 Python + 82 个 JS，336 passed, 0 failed, 0 skipped**。
+
 ## v2.3.4
 
 - **用量与请求列表加载提速**：
