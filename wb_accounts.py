@@ -1006,6 +1006,16 @@ def _active_conversation_limit(status, detail):
             or "maximum number of active conversations" in text.lower())
 
 
+def is_refresh_revoked_error(err_msg):
+    """True when an OAuth refresh error indicates a revoked/invalidated refresh token."""
+    low = str(err_msg or "").lower()
+    if "invalid_grant" in low or "refresh_token_revoked" in low or "refresh token revoked" in low:
+        return True
+    if "token has been revoked" in low:
+        return True
+    return "revoked" in low and ("refresh" in low or "grant" in low or "token" in low)
+
+
 class Account(object):
     def __init__(self, data, path=None):
         data = data or {}
@@ -1134,6 +1144,12 @@ class Account(object):
         self.cooldown_until = 0.0
         # 运行时标记：上游返回 401 或 token 为空时置为 True，提示需重新登录
         self.token_expired = bool(not self.access_token)
+        # Confirmed refresh token revocation (`invalid_grant` / `revoked`): persisted
+        # locally so restarts remember not to hammer the refresh endpoint until re-login.
+        self.refresh_revoked = bool(data.get("refreshRevoked", False)) and (not self.is_api_key)
+        # Runtime-only flag: confirmed upstream HTTP 401 on this access token so
+        # keepalive will not misjudge an unexpired-looking JWT `exp` as still valid.
+        self.auth_failed_401 = False
         # 上游账号级封禁（403 / code 11140）：不是有期限的冷却，而是持久化的
         # 禁用状态。重启、刷新 token、换身份、一键测试都不能自动放回池子；
         # 只有操作者在面板手动启用才解除。旧版本的 restrictedUntil 在加载时
@@ -1352,6 +1368,7 @@ class Account(object):
             "lastActivityReport": self.last_activity_report,
             # 持久化：6004 的恢复时间是上游给的事实，重启后仍然成立（见 __init__）。
             "modelCaps": {mid: dict(entry) for mid, entry in self.model_caps.items()},
+            "refreshRevoked": bool(self.refresh_revoked),
         }
 
     def _throttle_snapshot(self, now):
@@ -1405,6 +1422,12 @@ class Account(object):
             self._throttle_snapshot(now)
         with self._throttle_lock:
             balance_until = float(self.balance_until or 0.0)
+        is_non_renewable = (not self.is_api_key) and (
+            not self.refresh_token or bool(self.refresh_revoked)
+        )
+        access_token_left_seconds = (
+            None if (self.is_api_key or not exp) else max(0, int(exp - now))
+        )
         return {
             "uid": self.uid,
             "nickname": self.nickname or (self.uid[:8] if self.uid else "?"),
@@ -1427,9 +1450,13 @@ class Account(object):
             "proxy": self.proxy,
             "expiresAt": exp,
             "expiresIn": "expired" if is_token_expired else (_human_delta(exp - time.time()) if exp else None),
+            "accessTokenLeftSeconds": access_token_left_seconds,
             "tokenExpired": is_token_expired,
             "needRelogin": is_token_expired,
             "hasRefreshToken": bool(self.refresh_token),
+            "refreshRevoked": bool(self.refresh_revoked),
+            "nonRenewable": is_non_renewable,
+            "authFailed401": bool(self.auth_failed_401),
             "hasDeviceToken": bool(self.device_token),
             "lastError": last_error,
             "lastErrorDetail": last_error_detail or None,
@@ -2349,8 +2376,21 @@ class Account(object):
                                 proxy=self.proxy)
         except Exception as exc:
             err_msg = str(exc)
-            if "401" in err_msg or "Authorization" in err_msg or "Unauthorized" in err_msg:
+            if is_refresh_revoked_error(err_msg):
+                self.refresh_revoked = True
                 self.token_expired = True
+                self.auth_failed_401 = True
+                self._set_last_error(
+                    "refresh token 已被吊销 (invalid_grant)，常见原因：多端/官方客户端并发刷新；请重新扫码登录"
+                )
+                if self.path and os.path.exists(os.path.dirname(self.path)):
+                    try:
+                        self.save(os.path.dirname(self.path))
+                    except Exception:
+                        pass
+            elif "401" in err_msg or "Authorization" in err_msg or "Unauthorized" in err_msg:
+                self.token_expired = True
+                self.auth_failed_401 = True
                 self._set_last_error("登录已过期 (HTTP 401)，请重新登录")
             else:
                 self._set_last_error("refresh failed: %s" % exc)
@@ -2365,6 +2405,8 @@ class Account(object):
         self.access_token = token
         self.refresh_token = data.get("refreshToken") or self.refresh_token
         self.expires_at = jwt_exp(token) or self.expires_at
+        self.refresh_revoked = False
+        self.auth_failed_401 = False
         self.token_expired = False
         with self._throttle_lock:
             self.last_error = ""
@@ -4050,6 +4092,7 @@ class Account(object):
             self.last_error_detail = ""
             self.cooldown_until = 0.0
             self.token_expired = False
+            self.auth_failed_401 = False
 
     def throttle_wait(self, model=None):
         """Seconds until this account can serve `model` again (0 = right now)."""
@@ -6024,7 +6067,8 @@ EXPORT_VERSION = 1
 # exported for inspection but never trusted on import: a stale cooldown or a
 # disabled flag from another machine would silently cripple the target pool.
 VOLATILE_FIELDS = ("cooldownUntil", "lastError", "credits", "lastCheckin",
-                   "lastDailyChat", "lastActivityReport", "modelCaps", "tier")
+                   "lastDailyChat", "lastActivityReport", "modelCaps", "tier",
+                   "refreshRevoked")
 
 # The subset of VOLATILE_FIELDS that must not round-trip through the local
 # credential file at all: they are not trusted on load and not written by save(),

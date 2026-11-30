@@ -10619,11 +10619,11 @@ html:not([data-ui="next"]) .settings-cat-bar{
       <button type="button" class="settings-cat-btn" data-cat="system" onclick="filterSettingsCategory('system')">🛠️ 计费与运维 <span class="cat-count" data-count-cat="system"></span></button>
     </div>
     <div class="next-settings-groups" id="nextSettingsGroups">
-      <button type="button" class="next-settings-group active" data-settings-group="basic" data-tone="basic" aria-pressed="true" onclick="nextSettingsGroup('basic', this)"><span class="next-settings-group-dot" aria-hidden="true"></span><span class="next-settings-group-label">常规与安全</span><span class="next-settings-group-count">6</span></button>
+      <button type="button" class="next-settings-group active" data-settings-group="basic" data-tone="basic" aria-pressed="true" onclick="nextSettingsGroup('basic', this)"><span class="next-settings-group-dot" aria-hidden="true"></span><span class="next-settings-group-label">常规与安全</span><span class="next-settings-group-count">7</span></button>
       <button type="button" class="next-settings-group" data-settings-group="api" data-tone="api" aria-pressed="false" onclick="nextSettingsGroup('api', this)"><span class="next-settings-group-dot" aria-hidden="true"></span><span class="next-settings-group-label">集成与限额</span><span class="next-settings-group-count">3</span></button>
       <button type="button" class="next-settings-group" data-settings-group="network" data-tone="network" aria-pressed="false" onclick="nextSettingsGroup('network', this)"><span class="next-settings-group-dot" aria-hidden="true"></span><span class="next-settings-group-label">网络与伪装</span><span class="next-settings-group-count">6</span></button>
       <button type="button" class="next-settings-group" data-settings-group="model" data-tone="model" aria-pressed="false" onclick="nextSettingsGroup('model', this)"><span class="next-settings-group-dot" aria-hidden="true"></span><span class="next-settings-group-label">模型与路由</span><span class="next-settings-group-count">12</span></button>
-      <button type="button" class="next-settings-group" data-settings-group="stability" data-tone="stability" aria-pressed="false" onclick="nextSettingsGroup('stability', this)"><span class="next-settings-group-dot" aria-hidden="true"></span><span class="next-settings-group-label">限流与稳定</span><span class="next-settings-group-count">8</span></button>
+      <button type="button" class="next-settings-group" data-settings-group="stability" data-tone="stability" aria-pressed="false" onclick="nextSettingsGroup('stability', this)"><span class="next-settings-group-dot" aria-hidden="true"></span><span class="next-settings-group-label">限流与稳定</span><span class="next-settings-group-count">9</span></button>
       <button type="button" class="next-settings-group" data-settings-group="system" data-tone="system" aria-pressed="false" onclick="nextSettingsGroup('system', this)"><span class="next-settings-group-dot" aria-hidden="true"></span><span class="next-settings-group-label">系统与维护</span><span class="next-settings-group-count">7</span></button>
     </div>
     <div class="next-settings-head">
@@ -10649,6 +10649,25 @@ html:not([data-ui="next"]) .settings-cat-bar{
           <input id="setPwdNew" type="password" placeholder="至少 4 位" class="tw-control">
         </div>
         <button onclick="savePanelPassword(this)" class="tw-button-offset">修改密码</button>
+      </div>
+    </section>
+
+    <section data-cat="access" data-settings-group="basic" data-setting-keywords="ip_blacklist ip 黑名单 cidr 403">
+      <div class="tw-section-head">
+        <div>
+          <h2 class="tw-section-title">入站 IP 黑名单 <em id="setIpBlacklistState"></em></h2>
+          <div class="tw-help">
+            每行一个 IPv4、IPv6 或 CIDR（如 <code>198.51.100.0/24</code>）。命中后直接在网关入口回 <code>403 ip_blocked</code>（不选号、不写用量日志，防扫描刷屏）；仅当直连来源为本机回环或 <code>WB_TRUSTED_PROXIES</code> 可信反代时采信 <code>X-Real-IP</code> / <code>X-Forwarded-For</code>。面板与 <code>/health</code> 路由始终豁免，避免误锁管理入口。
+          </div>
+        </div>
+        <div class="tw-form-actions">
+          <button onclick="saveIpBlacklist(this)">保存黑名单</button>
+        </div>
+      </div>
+      <div class="tw-form-row" style="margin-top:8px">
+        <div class="tw-field" style="flex:1 1 100%;max-width:560px">
+          <textarea id="setIpBlacklist" rows="4" class="tw-control mono" placeholder="每行一个 IP 或 CIDR，例如：&#10;203.0.113.5&#10;198.51.100.0/24"></textarea>
+        </div>
       </div>
     </section>
 
@@ -11643,6 +11662,34 @@ html:not([data-ui="next"]) .settings-cat-bar{
           </div>
         </div>
       </section>
+      <section data-cat="models" data-settings-group="stability" data-setting-keywords="model_fallback 6004 降级链 限流映射 fallback">
+        <div class="tw-section-head">
+          <div>
+            <h2 class="tw-section-title">模型 6004 逐级降级链 <em id="setModelFallbackState"></em></h2>
+            <div class="tw-help">
+              某模型触发上游 <code>code 6004</code>（额度用尽）或整池模型冷却时，按顺序逐级回退到备选模型（单次请求最多 3 跳），自动过滤不可直接调用的类别别名（如 <code>auto</code> / <code>deep-model</code>）并遵循 API Key 模型限制，实际计费按最终命中的备选模型记账。默认关闭。
+            </div>
+          </div>
+          <div class="tw-form-actions">
+            <label class="tw-check-row">
+              <input id="setModelFallbackEnabled" type="checkbox" class="tw-check">
+              启用 6004 降级链
+            </label>
+            <label class="tw-check-row">
+              <input id="setModelFallbackAuto" type="checkbox" class="tw-check">
+              无显式映射时自动回退（免费优先）
+            </label>
+            <button onclick="saveModelFallback(this)">保存降级链</button>
+          </div>
+        </div>
+        <div class="tw-form-row" style="margin-top:8px">
+          <div class="tw-field" style="flex:1 1 100%;max-width:640px">
+            <div class="tw-field-label">手工映射表（每行：原模型 = 备选1, 备选2）</div>
+            <textarea id="setModelFallbackChains" rows="4" class="tw-control mono" placeholder="claude-sonnet-4-5 = deepseek-v4.1-flash, glm-5.3&#10;gpt-5.6-sol = gemini-3.5-flash, deepseek-v4.1-flash"></textarea>
+          </div>
+        </div>
+      </section>
+
       <section data-cat="stability" data-settings-group="stability">
         <div class="tw-section-head">
           <div>
@@ -16467,7 +16514,14 @@ function accountRow(a){
   // 凭证到期是「版本」这一格的第三行（区域徽章 → 会员档位 → 到期），桌面一眼
   // 能看到还有多久失效，不必再读账号格里那串次要信息。窄屏版本列整列隐藏，
   // 所以同一份内容在 .acct-meta 里还留了一个只对窄屏可见的副本（见 acct-exp-meta）。
-  const expBlock = '<div class="acct-exp acct-exp-inline" title="凭证到期：' + esc(expRaw) + '">到期：' + esc(expShort) + '</div>';
+  let nonRenewableBadge = '';
+  if(a.nonRenewable && !a.apiKey){
+    const nrTip = a.refreshRevoked
+      ? 'refresh token 已被吊销 (invalid_grant)，常见原因：多端或官方客户端并发刷新；当前 Access Token 到期或 401 后需重新扫码登录'
+      : '缺少 refresh token，Access Token 到期后无法自动续期，请重新登录';
+    nonRenewableBadge = '<span class="badge mini warn" style="margin-left:4px" title="' + esc(nrTip) + '">不可续期</span>';
+  }
+  const expBlock = '<div class="acct-exp acct-exp-inline" title="凭证到期：' + esc(expRaw) + (a.domain ? ' · 签发主机：' + esc(a.domain) : '') + '">到期：' + esc(expShort) + nonRenewableBadge + '</div>';
   const credText = cred
     ? ('<div class="credit-stack">'
        + '<div class="credit-main"><b>' + fmt(cred.remain) + '</b>'
@@ -16500,6 +16554,7 @@ function accountRow(a){
   const nameTipParts = [];
   if(a.nickname) nameTipParts.push(String(a.nickname));
   if(a.uid) nameTipParts.push('账号 ID：' + String(a.uid));
+  if(a.domain) nameTipParts.push('签发主机：' + String(a.domain));
   if(a.source) nameTipParts.push('来源：' + String(a.source));
   if(a.machineId) nameTipParts.push('设备码：' + String(a.machineId));
   const nameTip = nameTipParts.join(' · ');
@@ -21931,6 +21986,32 @@ async function loadSettings(showToast, opts){
         egressBackoffState.textContent = egressBackoff ? '(已启用)' : '(未启用)';
         egressBackoffState.style.color = egressBackoff ? 'var(--accent2)' : 'var(--dim)';
       }
+      const ipBlacklist = Array.isArray(data.ip_blacklist) ? data.ip_blacklist : [];
+      const ipBlacklistInput = document.getElementById('setIpBlacklist');
+      if(ipBlacklistInput) ipBlacklistInput.value = ipBlacklist.join('\n');
+      const ipBlacklistState = document.getElementById('setIpBlacklistState');
+      if(ipBlacklistState){
+        ipBlacklistState.textContent = ipBlacklist.length ? '(' + ipBlacklist.length + ' 条规则生效)' : '(未配置)';
+        ipBlacklistState.style.color = ipBlacklist.length ? 'var(--accent2)' : 'var(--dim)';
+      }
+      const mf = (data.model_fallback && typeof data.model_fallback === 'object') ? data.model_fallback : {};
+      const mfEnabled = mf.enabled === true;
+      const mfAuto = mf.auto_chain === true;
+      const mfChains = (mf.chains && typeof mf.chains === 'object') ? mf.chains : {};
+      const mfEnabledEl = document.getElementById('setModelFallbackEnabled');
+      const mfAutoEl = document.getElementById('setModelFallbackAuto');
+      const mfChainsEl = document.getElementById('setModelFallbackChains');
+      if(mfEnabledEl) mfEnabledEl.checked = mfEnabled;
+      if(mfAutoEl) mfAutoEl.checked = mfAuto;
+      if(mfChainsEl){
+        mfChainsEl.value = Object.keys(mfChains).map(k => k + ' = ' + (Array.isArray(mfChains[k]) ? mfChains[k].join(', ') : '')).join('\n');
+      }
+      const mfState = document.getElementById('setModelFallbackState');
+      if(mfState){
+        const ruleCount = Object.keys(mfChains).length;
+        mfState.textContent = mfEnabled ? ('(已启用 · ' + ruleCount + ' 条映射)') : '(未启用)';
+        mfState.style.color = mfEnabled ? 'var(--accent2)' : 'var(--dim)';
+      }
       const poolSeparation = data.pool_separation_enabled === true;
       const poolSeparationEffective = data.pool_separation_effective === true;
       const poolSeparationInput = document.getElementById('setPoolSeparation');
@@ -23400,6 +23481,58 @@ async function saveEgressBackoff(btn){
   try {
     await postJSON('/settings/save', {egress_backoff_enabled: value});
     toast(value ? '已启用：出口级瞬时失败退避' : '已关闭出口级瞬时失败退避', 'ok');
+    loadSettings();
+  } catch(e) {
+    toast('保存失败: ' + e.message, 'bad');
+  } finally {
+    if(btn) btn.disabled = false;
+  }
+}
+
+async function saveIpBlacklist(btn){
+  const el = document.getElementById('setIpBlacklist');
+  const rawLines = String((el && el.value) || '').split(/\r?\n/).map(s => s.trim()).filter(Boolean);
+  if(btn) btn.disabled = true;
+  try {
+    const res = await postJSON('/settings/save', {ip_blacklist: rawLines});
+    const saved = Array.isArray(res && res.ip_blacklist) ? res.ip_blacklist : rawLines;
+    toast(saved.length ? ('已保存入站 IP 黑名单（' + saved.length + ' 条）') : '已清空入站 IP 黑名单', 'ok');
+    loadSettings();
+  } catch(e) {
+    toast('保存失败: ' + e.message, 'bad');
+  } finally {
+    if(btn) btn.disabled = false;
+  }
+}
+
+async function saveModelFallback(btn){
+  const enEl = document.getElementById('setModelFallbackEnabled');
+  const autoEl = document.getElementById('setModelFallbackAuto');
+  const chainsEl = document.getElementById('setModelFallbackChains');
+  const enabled = !!(enEl && enEl.checked);
+  const auto_chain = !!(autoEl && autoEl.checked);
+  const chains = {};
+  const lines = String((chainsEl && chainsEl.value) || '').split(/\r?\n/);
+  for(const line of lines){
+    const s = line.trim();
+    if(!s || s.startsWith('#')) continue;
+    const eq = s.indexOf('=');
+    if(eq <= 0){
+      toast('格式有误，请使用「原模型 = 备选1, 备选2」: ' + s, 'bad');
+      return;
+    }
+    const src = s.slice(0, eq).trim();
+    const targets = s.slice(eq + 1).replace(/，/g, ',').split(',').map(x => x.trim()).filter(Boolean);
+    if(!src || !targets.length){
+      toast('缺少备选模型: ' + s, 'bad');
+      return;
+    }
+    chains[src] = targets;
+  }
+  if(btn) btn.disabled = true;
+  try {
+    await postJSON('/settings/save', {model_fallback: {enabled, auto_chain, chains}});
+    toast(enabled ? '已保存并启用模型 6004 降级链' : '已保存模型降级链配置（当前未启用）', 'ok');
     loadSettings();
   } catch(e) {
     toast('保存失败: ' + e.message, 'bad');
@@ -31559,6 +31692,8 @@ if (typeof SORT_DENY_TABLES !== 'undefined' && SORT_DENY_TABLES && SORT_DENY_TAB
     setRealmFallbackState: 1,
     setWindowProbeState: 1,
     setEgressBackoffState: 1,
+    setIpBlacklistState: 1,
+    setModelFallbackState: 1,
     setRestrictionHoldState: 1,
     setMaxPayloadMB: 1,
     setHeaderTimeoutState: 1,

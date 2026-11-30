@@ -86,13 +86,17 @@ def keepalive_lead_seconds():
     return hours * 3600
 
 
-def keepalive_due(expires_at, now=None, lead=None):
+def keepalive_due(expires_at, now=None, lead=None, confirmed_401=False):
     """Token 是否该续期。
 
+    confirmed_401 为 True 表示上游已明确回 401，即便 JWT 的 exp 尚未到
+    期也必须立刻刷新（不再误判为 AT 仍有效）。
     expires_at <= 0 表示拿不到到期时间（opaque token，或上游回执里没有
     expiresAt），此时无法判断剩余寿命，按「该续」处理 —— 这正是保活的意义。
     旧代码写成 `if exp and ...`，这类账号因此永远不会被续期。
     """
+    if confirmed_401:
+        return True
     if lead is None:
         lead = keepalive_lead_seconds()
     if now is None:
@@ -544,21 +548,31 @@ class Scheduler:
             # account - it only keeps the credential fresh.
             task_active = acc.task_active()
             rewards_ran = False
-            # 1. 检查 Token 剩余寿命（低于提前量就刷新保活）
-            if run_keepalive:
-                exp = acc.expires_at or 0
-                if keepalive_due(exp):
-                    if exp:
-                        left = int(exp - time.time())
-                        detail = f"剩余 {left}s" if left > 0 else f"已过期 {-left}s"
-                    else:
-                        detail = "到期时间未知"
-                    self.log(f"账号 [{uid8}] Token {detail}，执行主动保活刷新...")
-                    if acc.refresh():
-                        refreshed_count += 1
-                        self.log(f"✓ 账号 [{uid8}] Token 自动保活刷新成功")
-                    else:
-                        self.log(f"! 账号 [{uid8}] Token 保活刷新失败: {acc.last_error}")
+            # 1. 检查 Token 剩余寿命（低于提前量或已确认 401 时刷新保活；不可续期跳过并提示）
+            if run_keepalive and not getattr(acc, "is_api_key", False):
+                no_rt = hasattr(acc, "refresh_token") and not getattr(acc, "refresh_token", "")
+                if getattr(acc, "refresh_revoked", False) or no_rt:
+                    why_nr = ("refresh token 已吊销"
+                              if getattr(acc, "refresh_revoked", False)
+                              else "缺少 refresh token")
+                    self.log(f"跳过账号 [{uid8}] 保活：不可续期（{why_nr}），请重新登录")
+                else:
+                    exp = acc.expires_at or 0
+                    confirmed_401 = bool(getattr(acc, "auth_failed_401", False))
+                    if keepalive_due(exp, confirmed_401=confirmed_401):
+                        if confirmed_401:
+                            detail = "已确认 401"
+                        elif exp:
+                            left = int(exp - time.time())
+                            detail = f"剩余 {left}s" if left > 0 else f"已过期 {-left}s"
+                        else:
+                            detail = "到期时间未知"
+                        self.log(f"账号 [{uid8}] Token {detail}，执行主动保活刷新...")
+                        if acc.refresh():
+                            refreshed_count += 1
+                            self.log(f"✓ 账号 [{uid8}] Token 自动保活刷新成功")
+                        else:
+                            self.log(f"! 账号 [{uid8}] Token 保活刷新失败: {acc.last_error}")
 
             # 2. 如果是国内版账号，检查每日签到与猫猫旅行
             if acc.realm == "cn" and task_active:

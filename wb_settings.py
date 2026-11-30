@@ -10,6 +10,7 @@ Only the Python standard library is required.
 import fnmatch
 import hashlib
 import hmac
+import ipaddress
 import json
 import math
 import os
@@ -20,6 +21,7 @@ import threading
 import time
 
 import wb_client_aliases
+import wb_model_fallback
 import wb_time
 
 DEFAULT_PANEL_PASSWORD = "admin"
@@ -4028,6 +4030,120 @@ def find_proxy_slot(accounts_dir, slot_id):
         if entry["id"] == slot_id:
             return entry
     return None
+
+
+# ------------------------------------------------------------------
+# 模型 6004 逐级降级链与限流映射（默认关闭：显式开启后才在 6004 撞线时换模型）
+# ------------------------------------------------------------------
+MODEL_FALLBACK_KEY = "model_fallback"
+
+
+def model_fallback_config(accounts_dir):
+    """Return normalized `{enabled, auto_chain, chains}` for 6004 model fallback."""
+    raw = load(accounts_dir).get(MODEL_FALLBACK_KEY)
+    if not isinstance(raw, dict):
+        return {"enabled": False, "auto_chain": False, "chains": {}}
+    return {
+        "enabled": raw.get("enabled") is True,
+        "auto_chain": raw.get("auto_chain") is True,
+        "chains": wb_model_fallback.normalize_chains(raw.get("chains")),
+    }
+
+
+def validate_model_fallback_patch(raw):
+    """Validate an incoming `model_fallback` patch dict for `/settings/save`."""
+    return wb_model_fallback.validate_config_patch(raw)
+
+
+def set_model_fallback_config(accounts_dir, patch):
+    """Persist validated `model_fallback` fields and return the normalized config."""
+    clean = validate_model_fallback_patch(patch)
+    with _lock:
+        data = load(accounts_dir)
+        cur = model_fallback_config(accounts_dir)
+        if "enabled" in clean:
+            cur["enabled"] = clean["enabled"]
+        if "auto_chain" in clean:
+            cur["auto_chain"] = clean["auto_chain"]
+        if "chains" in clean:
+            cur["chains"] = clean["chains"]
+        data[MODEL_FALLBACK_KEY] = cur
+        save(accounts_dir, data)
+    return cur
+
+
+# ------------------------------------------------------------------
+# 入站 IP 黑名单（IPv4 / IPv6 / CIDR）
+# ------------------------------------------------------------------
+IP_BLACKLIST_KEY = "ip_blacklist"
+MAX_IP_BLACKLIST_ENTRIES = 512
+
+
+def parse_ip_blacklist(entries):
+    """Validate and canonicalize a list of IPv4/IPv6/CIDR strings."""
+    if not isinstance(entries, list):
+        raise ValueError("ip_blacklist must be a list of IP or CIDR strings")
+    if len(entries) > MAX_IP_BLACKLIST_ENTRIES:
+        raise ValueError(
+            "ip_blacklist cannot exceed %d entries" % MAX_IP_BLACKLIST_ENTRIES
+        )
+    out = []
+    seen = set()
+    for idx, item in enumerate(entries, 1):
+        if not isinstance(item, str):
+            raise ValueError("第 %d 项必须是字符串" % idx)
+        text = item.strip()
+        if not text:
+            continue
+        try:
+            if "/" in text:
+                canonical = str(ipaddress.ip_network(text, strict=False))
+            else:
+                canonical = str(ipaddress.ip_address(text))
+        except ValueError:
+            raise ValueError("第 %d 项不是合法的 IP 或 CIDR：%r" % (idx, text))
+        if canonical not in seen:
+            seen.add(canonical)
+            out.append(canonical)
+    return out
+
+
+def ip_blacklist(accounts_dir):
+    """Return canonical persisted inbound IP/CIDR blacklist (fail-safe [] on corrupt data)."""
+    raw = load(accounts_dir).get(IP_BLACKLIST_KEY)
+    if not isinstance(raw, list):
+        return []
+    out = []
+    seen = set()
+    for item in raw:
+        if not isinstance(item, str):
+            continue
+        text = item.strip()
+        if not text:
+            continue
+        try:
+            if "/" in text:
+                canonical = str(ipaddress.ip_network(text, strict=False))
+            else:
+                canonical = str(ipaddress.ip_address(text))
+        except ValueError:
+            continue
+        if canonical not in seen:
+            seen.add(canonical)
+            out.append(canonical)
+        if len(out) >= MAX_IP_BLACKLIST_ENTRIES:
+            break
+    return out
+
+
+def set_ip_blacklist(accounts_dir, entries):
+    """Validate and persist the inbound IP/CIDR blacklist."""
+    cleaned = parse_ip_blacklist(entries)
+    with _lock:
+        data = load(accounts_dir)
+        data[IP_BLACKLIST_KEY] = cleaned
+        save(accounts_dir, data)
+    return cleaned
 
 
 class PanelSessions(object):

@@ -1,3 +1,11 @@
+## v2.3.3
+
+- **`11-128` 分级内容抢救 + 成功步骤记忆缓存**：新增 [`wb_rescue.py`](../wb_rescue.py)，针对 `passthrough` / `append` 模式触发上游 `400/403`（`code 11-128` / `unapproved channel`）的请求执行请求级 3 阶渐进抢救（`split_system` → `strip_system` → `neutral_minimal`），使用独立预算而不消耗换号配额或触发账号熔断/冷却；仅在确认上游成功后按 `(realm, model, prompt_mode, system, tools)` 指纹缓存命中的阶段（30 分钟 TTL / 1024 条 LRU），缓存为空时不额外计算哈希，命中缓存仍被拦时立即失效回试原文；`custom` 模式保持退出且跨模型降级时不污染原模型缓存。
+- **模型 `6004` 逐级降级链 & 限流映射**：新增 [`wb_model_fallback.py`](../wb_model_fallback.py) 与设置页「模型 6004 逐级降级链」配置项（默认关闭），在模型撞 `6004` 额度上限或整池模型冷却时按手工映射优先、可选免费优先自动回退的方式逐级跳转（单次请求最多 3 跳），自动过滤 `auto` / `deep-model` 等非真实模型别名、避免成环、兼容 `-sg` 出口别名与 API Key 模型白名单，并准确将实际服务模型归因计费。
+- **「不可续期」与 `invalid_grant` 凭证诊断加固**：强化 `Account._refresh_locked()` 对 `invalid_grant` / `refresh token revoked` 吊销错误的识别与持久化（提示多端并发刷新原因），账号接口输出 `nonRenewable`、`refreshRevoked`、`accessTokenLeftSeconds`、`authFailed401` 与 `domain`，并在账号列表展示「不可续期」徽章与签发主机悬停提示；后台保活在 `confirmed_401` 状态下不再误判 AT 有效，同时跳过已确认不可续期的账号并在 `README.md` 补充排查说明。
+- **入站 IP 黑名单**：支持在设置页配置 IPv4 / IPv6 / CIDR 黑名单并校验规范化、保存即热生效；在网关请求入口基于可信反代解析（仅回环或 `WB_TRUSTED_PROXIES` 采信 `X-Real-IP` / `X-Forwarded-For`）直接拒绝命中来源并返回 `403 ip_blocked`，不选号、不写用量日志，同时对 `/health`、`/healthz` 与控制台管理路由保持豁免防误锁。
+- **全量测试**：**332 个套件：251 个 Python + 81 个 JS，332 passed, 0 failed, 0 skipped**。
+
 ## v2.3.2
 
 - **CodeArts 细粒度可用性与登录/缓存优化（PR #50 / #51 / #52 / #53）**：按「账号 × 模型」追踪可用性，单模型异常不再连坐整号；冷却时长与错误阈值改为可配置，连接层错误不再冷却账号、流内首包异常归入 `CodeArtsUnavailable`；修复浏览器 OAuth 登录链路问题；仅在目录相关开关变化时才清理模型缓存。

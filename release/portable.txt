@@ -82,6 +82,7 @@ wb_mcp.py
 wb_media.py
 wb_media_client.py
 wb_media_tasks.py
+wb_model_fallback.py
 wb_pool_media.py
 wb_pool_scope.py
 wb_pool_text.py
@@ -91,6 +92,7 @@ wb_probes.py
 wb_prompt.py
 wb_proxy.py
 wb_quota_scan.py
+wb_rescue.py
 wb_scheduler.py
 wb_settings.py
 wb_tasks.py
