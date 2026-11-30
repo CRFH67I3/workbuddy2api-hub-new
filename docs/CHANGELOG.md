@@ -1,3 +1,16 @@
+## v2.3.4
+
+- **用量与请求列表加载提速**：
+  - [`wb_pricing.py`](../wb_pricing.py) 的 `runtime_overrides()`、`markup_for()` 改走已有 1s TTL `_file_key(path)` 缓存并纳入 `_data_paths()`，`save_runtime_override()` 写入后即时失效，消除用量全量折叠期间每行一次 `nt.stat` 与路径拼接开销（真实 5 万条数据冷扫描从 ~10.9s 降至 ~2.5s）。
+  - [`wb_proxy.py`](../wb_proxy.py) 的 `Handler._send_json_bytes()` 对 ≥ 2 KB 且客户端支持 `Accept-Encoding: gzip` 的面板 JSON 响应自动做 deterministic gzip 压缩（附 `Vary: Accept-Encoding` 与 `-gzip` ETag 304 协商），`_json_cached()` / `_json_cached_panel()` 复用 `(etag, redacted)` 字节缓存。
+  - 强化 `/usage/recent` `_recent_cached_entry()` 指纹缓存（移除日志未变时的 15s 硬过期、扩大至 32 槽并复用给非 `watch=1` 与 `watch=1` 请求）。
+  - [`dashboard.html`](../dashboard.html) 的 `startDashboard()` 并行发起 `loadSettings()` 与 `initRealm()`，`loadAnalytics()` 并行发起趋势/剩余用量/积分获取请求；服务启动后通过守护线程 `_start_usage_warmup()`（可通过 `WB_USAGE_WARMUP=0` 关闭）后台静默预热统计与常用请求列表缓存。
+- **控制台可观测性与运维增强**：
+  - 首页 `Handler._dashboard()` 在命中 `_dashboard_gzip_cached(etag)` 时直接返回缓存压缩字节，跳过多余磁盘读取。
+  - 设置页展示 `11-128` 抢救记忆统计并提供「清空抢救记忆」按钮（`POST /settings/rescue/reset`）；请求列表、搜索筛选与失败详情弹窗新增 `降级自 <原模型>`（`fallback_from`）徽章；「模型 6004 逐级降级链」增加可视化下拉快捷填表；账号列表筛选新增 `不可续期 / 凭证失效`（`non_renewable`）。
+- **NAS Docker 部署指南**：新增 [`docs/NAS-DOCKER.md`](NAS-DOCKER.md) 并在 `README.md` 与 `release/portable.txt` 收录。
+- **全量测试**：**335 个套件：253 个 Python + 82 个 JS，335 passed, 0 failed, 0 skipped**。
+
 ## v2.3.3
 
 - **`11-128` 分级内容抢救 + 成功步骤记忆缓存**：新增 [`wb_rescue.py`](../wb_rescue.py)，针对 `passthrough` / `append` 模式触发上游 `400/403`（`code 11-128` / `unapproved channel`）的请求执行请求级 3 阶渐进抢救（`split_system` → `strip_system` → `neutral_minimal`），使用独立预算而不消耗换号配额或触发账号熔断/冷却；仅在确认上游成功后按 `(realm, model, prompt_mode, system, tools)` 指纹缓存命中的阶段（30 分钟 TTL / 1024 条 LRU），缓存为空时不额外计算哈希，命中缓存仍被拦时立即失效回试原文；`custom` 模式保持退出且跨模型降级时不污染原模型缓存。
