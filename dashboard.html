@@ -9803,7 +9803,7 @@ html:not([data-ui="next"]) .settings-cat-bar{
     <div class="console-filterbar acct-filterbar" aria-label="账号列表筛选">
       <input id="accountSearchFilter" class="console-search" type="search" placeholder="搜索昵称、备注或 UID" aria-label="搜索账号" oninput="ACCOUNT_FILTERS.query=this.value;clearAccountSelection();renderAccounts()">
       <select id="accountStatusFilter" aria-label="账号状态" onchange="ACCOUNT_FILTERS.status=this.value;clearAccountSelection();renderAccounts()">
-        <option value="">全部状态</option><option value="healthy">可用</option><option value="attention">需关注</option><option value="disabled">本地停用</option>
+        <option value="">全部状态</option><option value="healthy">可用</option><option value="attention">需关注</option><option value="non_renewable">不可续期 / 凭证失效</option><option value="disabled">本地停用</option>
       </select>
       <select id="accountGroupFilter" aria-label="账号分组" onchange="ACCOUNT_FILTERS.group=this.value;clearAccountSelection();renderAccounts()">
         <option value="">全部分组</option>
@@ -11469,6 +11469,10 @@ html:not([data-ui="next"]) .settings-cat-bar{
         <div class="tw-help tw-mt-1.5">
           只作用于对外对话；网页活跃、保活与签到等网关内部请求不注入。内容上限 64 KiB。
         </div>
+        <div class="tw-form-actions tw-mt-2">
+          <span class="tw-help" style="margin:0">11-128 内容抢救记忆：<b id="setContentRescueStats" class="mono">0 条</b></span>
+          <button type="button" class="sec mini" onclick="resetContentRescue(this)">清空抢救记忆</button>
+        </div>
       </section>
 
       <section data-cat="tasks" data-settings-group="model">
@@ -11684,6 +11688,12 @@ html:not([data-ui="next"]) .settings-cat-bar{
         </div>
         <div class="tw-form-row" style="margin-top:8px">
           <div class="tw-field" style="flex:1 1 100%;max-width:640px">
+            <div class="tw-form-actions" style="margin-bottom:6px;flex-wrap:wrap">
+              <input id="mfQuickSource" list="mfModelOptions" class="tw-control mono" placeholder="原模型（可下拉选）" style="flex:1;min-width:150px;max-width:230px">
+              <input id="mfQuickTarget" list="mfModelOptions" class="tw-control mono" placeholder="备选模型（可下拉选）" style="flex:1;min-width:150px;max-width:230px">
+              <button type="button" class="sec mini" onclick="appendModelFallbackRule()">+ 加入映射</button>
+              <datalist id="mfModelOptions"></datalist>
+            </div>
             <div class="tw-field-label">手工映射表（每行：原模型 = 备选1, 备选2）</div>
             <textarea id="setModelFallbackChains" rows="4" class="tw-control mono" placeholder="claude-sonnet-4-5 = deepseek-v4.1-flash, glm-5.3&#10;gpt-5.6-sol = gemini-3.5-flash, deepseek-v4.1-flash"></textarea>
           </div>
@@ -13614,6 +13624,7 @@ async function loadModels(){
     const r = await getJSON('/v1/models?realm=' + encodeURIComponent(window.VIEW_REALM));
     const list = r.data || [];
     window.MODELS_DATA = list;
+    if(typeof refreshModelFallbackOptions === 'function') refreshModelFallbackOptions();
     if(typeof globalThis !== 'undefined') globalThis.MODELS_DATA = list;
     mergeUnseenModelsForCurrentRealm();
     renderModelsSourceLine(r.catalog || null);
@@ -16738,6 +16749,9 @@ function accountMatchesFilters(a){
   if(ACCOUNT_FILTERS.group && String(a.group || '') !== ACCOUNT_FILTERS.group) return false;
   if(ACCOUNT_FILTERS.errorCode && accountErrorCode(a) !== ACCOUNT_FILTERS.errorCode) return false;
   if(ACCOUNT_FILTERS.status === 'disabled') return !a.enabled || !!a.accountBanned;
+  if(ACCOUNT_FILTERS.status === 'non_renewable'){
+    return !!(a.nonRenewable || a.refreshRevoked || a.tokenExpired || a.expiresIn === 'expired');
+  }
   const attention = !accountIsHealthy(a);
   if(ACCOUNT_FILTERS.status === 'healthy') return !attention;
   if(ACCOUNT_FILTERS.status === 'attention') return !!attention;
@@ -19573,7 +19587,11 @@ async function refreshInner(gen, polled){
         if(costKey) COST_TIP_ROWS.set(costKey, r);
         return '<tr>'
         + '<td class="mono c-time" data-label="时间">' + esc((r.iso||'').replace('T',' ').slice(5)) + '</td>'
-        + '<td class="mono c-model" data-label="模型">' + esc(r.model) + '</td>'
+        + '<td class="mono c-model" data-label="模型">' + esc(r.model)
+        +   (r.fallback_from && r.fallback_from !== r.model
+              ? ' <span class="badge mini warn" title="触发 6004 降级：原模型 ' + esc(r.requested_model || r.fallback_from) + ' → 实际服务 ' + esc(r.model) + '">降级自 ' + esc(r.requested_model || r.fallback_from) + '</span>'
+              : '')
+        + '</td>'
         + '<td data-label="推理强度">' + (r.reasoning_effort ? ('<span class="badge-effort">' + esc(r.reasoning_effort) + '</span>') : '<span style="color:var(--dim)">—</span>') + '</td>'
         + '<td class="mono" style="font-size:11px;color:var(--dim)" data-label="账号" title="' + esc(r.account||'') + '">' + esc(acctName(r.account)) + '</td>'
         + '<td class="mono c-key" style="font-size:11px;color:var(--dim)" data-label="API Key" title="' + esc(r.key||'') + '">' + esc(r.key_name || '—') + '</td>'
@@ -19714,7 +19732,7 @@ function renderRecentView(){
   const serverCount = recentServerFilters().length;
   const rows = RECENT_RENDER.rows.filter(r => {
     if(!q) return true;
-    return [r.model, RECENT_RENDER.acctName(r.account), r.account, r.key_name, r.key]
+    return [r.model, r.fallback_from, r.requested_model, RECENT_RENDER.acctName(r.account), r.account, r.key_name, r.key]
       .some(v => String(v || '').toLowerCase().includes(q));
   });
   const count = document.getElementById('recentFilterCount');
@@ -19753,7 +19771,7 @@ function openRecentFailDetail(idx){
   const code = Number(r.status) > 0 ? String(Number(r.status)) : '';
   const pairs = [
     ['时间', String(r.iso || '').replace('T', ' ') || '—'],
-    ['模型', r.model || '—'],
+    ['模型', (r.model || '—') + (r.fallback_from && r.fallback_from !== r.model ? ('（降级自 ' + (r.requested_model || r.fallback_from) + '）') : '')],
     ['账号', (RECENT_RENDER.acctName(r.account) || '—') + (r.account ? '（' + String(r.account).slice(0, 8) + '…）' : '')],
     ['API Key', r.key_name || r.key || '—'],
     ['HTTP 状态', code || '—'],
@@ -20066,13 +20084,13 @@ async function startDashboard(){
   // 页面，内存里的旧筛选会留着把账号列表过滤成空；普通刷新时浏览器还可能把
   // <select> 的旧值恢复回 DOM。两边都清掉，状态与控件才一致。
   resetAccountFilters();
-  // 前两步决定下面各自查什么（VIEW_REALM / 面板可见性），必须先行；之后就并行，
-  // 别让国内版那条约 2 秒的成长任务接口把首屏的用量卡片拖在后面。
-  await loadSettings(false, {deferSecondary: true});
+  // 设置与区域各自独立，并行拉取省掉一趟串行往返；两边都落定后再启动次要目录。
+  const settingsPromise = loadSettings(false, {deferSecondary: true});
+  await initRealm();
+  await settingsPromise;
   // 新面板把账号固定成独立页：服务端仍保留 accounts_separate_tab 字段给旧壳，
   // 但新壳每次都按拆分布局渲染，避免账号区被搬回总览。
   if(window.__NEXT_UI__) applyAccountsTabLayout(true);
-  await initRealm();
   const initialTab = MAIN_TABS.includes(window.__MAIN_TAB__)
     ? window.__MAIN_TAB__ : (window.__NEXT_UI__ ? 'overview' : 'gateway');
   if(initialTab === 'analytics') switchMainTab(initialTab);
@@ -21912,6 +21930,14 @@ async function loadSettings(showToast, opts){
         promptState.style.color = promptMode === 'passthrough'
           ? 'var(--dim)' : 'var(--accent2)';
       }
+      const rescueEl = document.getElementById('setContentRescueStats');
+      if(rescueEl){
+        const cr = (data.content_rescue && typeof data.content_rescue === 'object') ? data.content_rescue : {};
+        const n = Number(cr.entries || 0);
+        const cap = Number(cr.max_entries || 1024);
+        const ttlMin = Math.round(Number(cr.ttl_seconds || 1800) / 60);
+        rescueEl.textContent = n + ' 条（TTL ' + ttlMin + ' 分钟 / 上限 ' + cap + '）';
+      }
       const localWeb = data.local_web_tools === true;
       const localWebInput = document.getElementById('setLocalWebTools');
       if(localWebInput) localWebInput.checked = localWeb;
@@ -22012,6 +22038,7 @@ async function loadSettings(showToast, opts){
         mfState.textContent = mfEnabled ? ('(已启用 · ' + ruleCount + ' 条映射)') : '(未启用)';
         mfState.style.color = mfEnabled ? 'var(--accent2)' : 'var(--dim)';
       }
+      refreshModelFallbackOptions();
       const poolSeparation = data.pool_separation_enabled === true;
       const poolSeparationEffective = data.pool_separation_effective === true;
       const poolSeparationInput = document.getElementById('setPoolSeparation');
@@ -23539,6 +23566,75 @@ async function saveModelFallback(btn){
   } finally {
     if(btn) btn.disabled = false;
   }
+}
+
+async function resetContentRescue(btn){
+  if(btn) btn.disabled = true;
+  try {
+    const res = await postJSON('/settings/rescue/reset', {});
+    const cr = (res && res.content_rescue) || {};
+    const rescueEl = document.getElementById('setContentRescueStats');
+    if(rescueEl){
+      const n = Number(cr.entries || 0);
+      const cap = Number(cr.max_entries || 1024);
+      const ttlMin = Math.round(Number(cr.ttl_seconds || 1800) / 60);
+      rescueEl.textContent = n + ' 条（TTL ' + ttlMin + ' 分钟 / 上限 ' + cap + '）';
+    }
+    toast((res && res.message) || '11-128 内容抢救记忆已清空', 'ok');
+  } catch(e) {
+    toast('清空失败: ' + e.message, 'bad');
+  } finally {
+    if(btn) btn.disabled = false;
+  }
+}
+
+function refreshModelFallbackOptions(){
+  const dl = document.getElementById('mfModelOptions');
+  if(!dl) return;
+  const aliases = new Set(['auto', 'auto-chat', 'deep-model', 'balanced-model', 'fast-model', 'primary-model', 'default-model']);
+  const seen = new Set();
+  const list = [];
+  const push = (id) => {
+    const s = String(id || '').trim();
+    if(!s || aliases.has(s.toLowerCase()) || seen.has(s)) return;
+    seen.add(s);
+    list.push(s);
+  };
+  (Array.isArray(window.MODELS_DATA) ? window.MODELS_DATA : []).forEach(m => push(m && (m.id || m)));
+  (Array.isArray(window.QUOTA_MODEL_CATALOG) ? window.QUOTA_MODEL_CATALOG : []).forEach(m => push(m && (m.id || m)));
+  dl.innerHTML = list.map(id => '<option value="' + esc(id) + '"></option>').join('');
+}
+
+function appendModelFallbackRule(){
+  const srcEl = document.getElementById('mfQuickSource');
+  const dstEl = document.getElementById('mfQuickTarget');
+  const box = document.getElementById('setModelFallbackChains');
+  const src = String((srcEl && srcEl.value) || '').trim();
+  const dst = String((dstEl && dstEl.value) || '').trim();
+  if(!src || !dst){
+    toast('请先填写原模型与备选模型', 'warn');
+    return;
+  }
+  if(src.toLowerCase() === dst.toLowerCase()){
+    toast('原模型与备选模型不能相同', 'warn');
+    return;
+  }
+  const lines = String((box && box.value) || '').split(/\r?\n/).filter(l => l.trim() !== '');
+  let updated = false;
+  const nextLines = lines.map(line => {
+    const eq = line.indexOf('=');
+    if(eq <= 0) return line;
+    const k = line.slice(0, eq).trim();
+    if(k.toLowerCase() !== src.toLowerCase()) return line;
+    updated = true;
+    const targets = line.slice(eq + 1).replace(/，/g, ',').split(',').map(x => x.trim()).filter(Boolean);
+    if(!targets.some(t => t.toLowerCase() === dst.toLowerCase())) targets.push(dst);
+    return k + ' = ' + targets.join(', ');
+  });
+  if(!updated) nextLines.push(src + ' = ' + dst);
+  if(box) box.value = nextLines.join('\n');
+  if(dstEl) dstEl.value = '';
+  toast('已加入映射，点击「保存降级链」后生效', 'ok');
 }
 
 async function savePoolSeparation(btn){
@@ -27186,12 +27282,13 @@ function renderPerfMatrix(usage, perf){
 
 async function loadAnalytics(){
   try {
-    // 载荷永远按当前选中的窗口取，它的 window 桶就是第一列要展示的数字。
-    const data = await getJSON('/usage/analytics' + analyticsQuery(), POLL_READ);
-    renderAnalytics(data);
+    // 四个独立读接口同时发出，各自返回即渲染，避免时间序列/剩余额度/积分包被押在后面。
+    const analyticsPromise = getJSON('/usage/analytics' + analyticsQuery(), POLL_READ);
     loadUsageSeries();
     loadRemainingUsage();
     loadCreditGrants();
+    const data = await analyticsPromise;
+    renderAnalytics(data);
   } catch(err) {
     console.error('loadAnalytics failed:', err);
   }
