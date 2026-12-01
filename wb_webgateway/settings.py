@@ -31,6 +31,9 @@ def defaults():
             {"name": "workbuddy", "enabled": False, "priority": 10, "fallback": True,
              "realm": None, "allowed_uids": None, "max_results": 5,
              "freshness": "", "timeout_ms": 20000},
+            {"name": "agentic", "enabled": False, "priority": 15, "fallback": True,
+             "realm": None, "allowed_uids": None, "max_results": 5,
+             "timeout_ms": 120000},
             {"name": "local-engines", "enabled": True, "priority": 20, "fallback": True},
         ],
         "fetch_providers": [
