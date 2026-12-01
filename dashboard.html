@@ -15949,8 +15949,12 @@ async function getJSON(url, opts){
   const hit = GETJSON_INFLIGHT.get(key);
   if(hit && (Date.now() - hit.at) < GETJSON_STALE_MS) return hit.p;
   const run = async () => {
+    const sentToken = PANEL_TOKEN;
     const r = await fetch(url, {cache: cache, headers: authHeaders()});
-    if(r.status === 401 || r.status === 403){ panelSessionLost(); throw new Error('unauthorized'); }
+    if(r.status === 401 || r.status === 403){
+      if(sentToken === PANEL_TOKEN) panelSessionLost();
+      throw new Error('unauthorized');
+    }
     if(!r.ok) throw new Error(r.status);
     return r.json();
   };
@@ -15965,15 +15969,23 @@ async function getJSON(url, opts){
 // 只有真的会被轮询、且服务端确实发 ETag 的只读接口才用它；其余读取保持默认的
 // no-store，免得"顺手加上"之后把必须每次都新的响应也变成可缓存校验的。
 const POLL_READ = {revalidate: true};
-async function postJSON(url, body){
+async function postJSON(url, body, opts){
   if(GATEWAY_DOWN) throw new Error('服务已关闭');
+  const sentToken = PANEL_TOKEN;
   const r = await fetch(url, {method:'POST', headers: authHeaders({'Content-Type':'application/json'}),
                               body: JSON.stringify(body || {})});
   const t = await r.text();
   let parsed = {};
   try { parsed = t ? JSON.parse(t) : {}; } catch(e) { parsed = {raw: t}; }
-  if(r.status === 401 || r.status === 403){ panelSessionLost(); throw new Error('unauthorized'); }
-  if(!r.ok) throw new Error((parsed.error && parsed.error.message) || r.status);
+  const errMsg = (parsed && parsed.error && parsed.error.message) || '';
+  if(opts && opts.keepSessionOn401 && r.status === 401 && errMsg && errMsg !== 'panel password required'){
+    throw new Error(errMsg);
+  }
+  if(r.status === 401 || r.status === 403){
+    if(sentToken === PANEL_TOKEN) panelSessionLost();
+    throw new Error('unauthorized');
+  }
+  if(!r.ok) throw new Error(errMsg || r.status);
   return parsed;
 }
 function toast(msg, kind){
@@ -22334,7 +22346,7 @@ async function savePanelPassword(btn){
   if(!cur || !nw){ toast('请填写当前密码和新密码', 'warn'); return; }
   btn.disabled = true;
   try {
-    const data = await postJSON('/panel/password', {current: cur, new: nw});
+    const data = await postJSON('/panel/password', {current: cur, new: nw}, {keepSessionOn401: true});
     if(data.token){
       panelStoreToken(data.token, PANEL_REMEMBER);
     }
@@ -22948,11 +22960,12 @@ async function saveIdentityVersions(btn){
   });
   if(btn) btn.disabled = true;
   try {
-    await postJSON('/settings/save', {identity_versions: versions, panel_password: password});
+    await postJSON('/settings/save', {identity_versions: versions, panel_password: password}, {keepSessionOn401: true});
     toast('出站身份版本号已保存', 'ok');
     toggleIdentityVersionEditor(false);
     loadSettings();
   } catch(e) {
+    if(isAuthError(e)) return;
     toast('保存失败: ' + e.message, 'bad');
   } finally {
     if(btn) btn.disabled = false;
@@ -24924,7 +24937,9 @@ async function loadKeyExtraModelCatalog(row){
   const realms = bound ? [bound] : ['intl', 'cn'];
   for(const realm of realms){
     try {
-      const r = await getJSON('/v1/media/models?realm=' + realm);
+      const resp = await fetch('/v1/media/models?realm=' + realm, {cache: 'no-store', headers: authHeaders()});
+      if(!resp.ok) continue;
+      const r = await resp.json().catch(() => null);
       for(const m of ((r && r.models) || [])){
         const id = String((m && m.id) || '');
         if(!id || seen.has(id)) continue;

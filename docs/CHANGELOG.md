@@ -1,3 +1,11 @@
+## v2.3.9
+
+- **修复面板修改密码触发 401 踢出登录的竞态与错误提示吞没问题**：
+  - [`wb_settings.py`](../wb_settings.py) 的 `PanelSessions` 新增 `revoke_others(keep_token)`，[`wb_proxy.py`](../wb_proxy.py) 的 `POST /panel/password` 改密为非默认密码时只吊销其他浏览器会话、保留当前标签页会话，消除 5 秒定时轮询带着旧 token 在飞晚到触发 401 踢下线的竞态（此前仅改成 `admin` 时未吊销旧 token 才不触发）。
+  - [`dashboard.html`](../dashboard.html) 的 `postJSON()` 新增 `keepSessionOn401` 选项，`savePanelPassword()` 与 `saveIdentityVersions()` 遇到「当前密码不正确」等业务校验 401 时留在当前页弹出明确错误提示，不再被通用 401 拦截器清会话踢出；`getJSON()` 与 `postJSON()` 同时校验 `sentToken === PANEL_TOKEN`，避免过期旧 token 的延迟响应误杀新会话。
+- **修复纯文本入口编辑 API Key 误退出登录**：`loadKeyExtraModelCatalog()` 改用普通 `fetch`，`/v1/media/models` 在纯文本号池入口返回 `403 pool_boundary` 时静默降级，不再触发 `panelSessionLost()`。
+- **回归测试**：扩展 [`tests/_test_panel_password.py`](../tests/_test_panel_password.py) 并新增 [`tests/_test_panel_password_ui.js`](../tests/_test_panel_password_ui.js)；全量测试 **341 个套件：256 个 Python + 85 个 JS，341 passed, 0 failed, 0 skipped**。
+
 ## v2.3.8
 
 - **新增 WorkBuddy 云端 `agentic_search` 搜索后端（[PR #59](https://github.com/niyouqianma/workbuddy2api-hub/pull/59) / [#58](https://github.com/niyouqianma/workbuddy2api-hub/issues/58)，感谢 [@Swcmb](https://github.com/Swcmb)）**：
