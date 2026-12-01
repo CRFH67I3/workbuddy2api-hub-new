@@ -13485,7 +13485,7 @@ def runtime_settings_view():
         "accounts_dir": ACCOUNTS_DIR,
         "usage_dir": USAGE_DIR,
         "settings_file": wb_settings.settings_path(ACCOUNTS_DIR),
-"version": "2.3.6",
+"version": "2.3.7",
     }
 def current_account():
     """Account used for display purposes (health / usage summaries)."""
@@ -14238,7 +14238,7 @@ def merge_reasoning(base, live):
         out.setdefault("defaultEffort", out["effort"])
         out.pop("effort", None)
     return out
-def merge_catalog(primary, realm=None, extras=False):
+def merge_catalog(primary, realm=None, extras=False, source=None):
     r = realm or CURRENT_REALM
     merged = {}
     # "all" is the union of both realms. The analytics dashboard lists every
@@ -14262,10 +14262,14 @@ def merge_catalog(primary, realm=None, extras=False):
             base = merged.get(mid) or {}
             base_reasoning = base.get("reasoning")
             live = dict(meta)
-            # A live/cache catalogue can report x0.00 while the bundled table
-            # knows the model is paid (issue #774). Do not let that placeholder
-            # downgrade a known-paid model to "free"; all other fields update.
-            if (credits_is_free(live.get("credits"))
+            # Real-time upstream /v3/config (source == "remote") is the single
+            # source of truth for multipliers, so limited-time free promotions
+            # (e.g. a paid model becoming x0.00) and price restorations
+            # propagate immediately without code releases. Keep the #774 guard
+            # for stale local cache / legacy files (and direct callers that
+            # omit source).
+            if (source != "remote"
+                    and credits_is_free(live.get("credits"))
                     and base.get("credits")
                     and not credits_is_free(base.get("credits"))):
                 live.pop("credits", None)
@@ -14392,7 +14396,7 @@ def fetch_models(realm=None):
             extras = False
             if live:
                 source = "endpoint"
-        entries = merge_catalog(live, realm=r, extras=extras)
+        entries = merge_catalog(live, realm=r, extras=extras, source=source)
         note_bundled_reasoning(r, live, entries)
         if not live:
             # 没有任何活数据：清单完全来自内置快照（硬编码兜底）。
@@ -14953,7 +14957,7 @@ def refresh_catalog(realm):
         ids, meta = remote
         live = [(mid, meta.get(mid) or {})
                 for mid in curate_remote_catalog(realm, ids, meta)]
-        entries = merge_catalog(live, realm=realm, extras=True)
+        entries = merge_catalog(live, realm=realm, extras=True, source="remote")
         note_bundled_reasoning(realm, live, entries)
         with _lock:
             _models_cache[realm] = {"at": time.time(), "data": entries}
@@ -23986,7 +23990,7 @@ class Handler(BaseHTTPRequestHandler):
             super().finish()
         except (ConnectionResetError, BrokenPipeError, ConnectionAbortedError):
             pass
-    server_version = "wb-proxy/2.3.6"
+    server_version = "wb-proxy/2.3.7"
     def log_message(self, fmt, *args):
         # 静默过滤前端看板高频定时心跳的正常 200 GET 请求（/logs、/usage、/accounts 轮询等）
         # 避免自增死循环刷屏与日志污染。遇 4xx/5xx 异常或所有非 GET 业务操作依然如实记录。

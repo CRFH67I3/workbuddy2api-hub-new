@@ -1,3 +1,11 @@
+## v2.3.7
+
+- **实时 `/v3/config` 成为模型倍率唯一真相**：
+  - [`wb_proxy.py`](../wb_proxy.py) 的 `merge_catalog()` 新增 `source` 参数并在 `fetch_models()` 与 `refresh_catalog()` 中透传；当目录来自实时上游 API（`source == "remote"`）时，直接采信上游返回的实时 `credits`（例如国际版限免期间 `deepseek-v4.1-flash` 自动显示 `x0.00`，活动结束后上游改回 `x0.11` 也会自动同步，无需修改静态表再次发版）。
+  - 保留本地桌面旧缓存 / 兜底路径（`source != "remote"`）的 `#774` 防降级保护，离线或旧缓存仍维持静态表中的已付费价格兜底。
+  - 更新 [`tests/_test_remote_catalog.py`](../tests/_test_remote_catalog.py) 覆盖实时限免同步、活动恢复及本地缓存 `#774` 防降级场景。
+- **全量测试**：**338 个套件：255 个 Python + 83 个 JS，338 passed, 0 failed, 0 skipped**。
+
 ## v2.3.6
 
 - **修复打开前端日志流导致 CPU 飙升与风扇狂转（Mac / Docker）**：
