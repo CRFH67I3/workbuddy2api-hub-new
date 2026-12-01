@@ -132,5 +132,27 @@ reg = gw.build_registry(pool=None, accounts_dir=None)
 check("build_registry registers agentic", "agentic" in [p.name for p in reg.all()],
       [p.name for p in reg.all()])
 
+print("[7] timeout bounds")
+# 面板保存时新条目不带 timeout_ms（prevPick 拿到空对象），缺省值必须在
+# settings 侧落地，否则 agentic 会被补成 20s、深度检索中途被截断。
+norm = gw_settings.normalize({"search_providers": [
+    {"name": "agentic", "enabled": True},
+    {"name": "workbuddy", "enabled": True},
+    {"name": "local-engines", "enabled": True},
+]})
+by_name = {e["name"]: e for e in norm["search_providers"]}
+check("agentic timeout defaults to 120s when omitted",
+      by_name["agentic"]["timeout_ms"] == 120000, by_name["agentic"])
+check("agentic timeout keeps a long upper bound",
+      gw_settings.normalize({"search_providers": [
+          {"name": "agentic", "timeout_ms": 280000}]})["search_providers"][0]["timeout_ms"]
+      == 280000)
+check("workbuddy timeout defaults unchanged",
+      by_name["workbuddy"]["timeout_ms"] == 20000, by_name["workbuddy"])
+check("workbuddy timeout cap unchanged",
+      gw_settings.normalize({"search_providers": [
+          {"name": "workbuddy", "timeout_ms": 999999}]})["search_providers"][0]["timeout_ms"]
+      == 60000)
+
 print("PASS=%d FAIL=%d" % (PASS, FAIL))
 sys.exit(1 if FAIL else 0)
