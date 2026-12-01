@@ -3225,6 +3225,7 @@ if(!window.__NEXT_UI__ && defaultConsoleLayout) {
     '搜索后端': 'Search providers',
     '抓取后端': 'Fetch providers',
     '元宝账号池': 'Yuanbao account pool',
+    '云端深度检索': 'Cloud deep search (agentic)',
     '本地引擎': 'Local engines',
     '本机 HTTP': 'Local HTTP',
     '全池随机轮换': 'Rotate the whole pool',
@@ -4721,6 +4722,7 @@ if(!window.__NEXT_UI__ && defaultConsoleLayout) {
     "搜索后端": "搜尋後端",
     "抓取后端": "抓取後端",
     "元宝账号池": "元寶帳號池",
+    "云端深度检索": "雲端深度檢索",
     "本地引擎": "本機引擎",
     "本机 HTTP": "本機 HTTP",
     "全池随机轮换": "全池隨機輪換",
@@ -11557,6 +11559,10 @@ html:not([data-ui="next"]) .settings-cat-bar{
             <label class="tw-check-row tw-check-row-compact">
               <input id="setSearchWorkbuddy" type="checkbox" class="tw-check" onchange="saveWebGateway()">
               WorkBuddy 元宝
+            </label>
+            <label class="tw-check-row tw-check-row-compact">
+              <input id="setSearchAgentic" type="checkbox" class="tw-check" onchange="saveWebGateway()">
+              云端深度检索
             </label>
             <label class="tw-check-row tw-check-row-compact">
               <input id="setSearchLocal" type="checkbox" class="tw-check" onchange="saveWebGateway()">
@@ -21992,11 +21998,14 @@ async function loadSettings(showToast, opts){
       if(gwMode) gwMode.value = gateway.web_search_mode || 'multi';
       const gwPick = (list, name) => (Array.isArray(list) ? list : []).filter(x => x && x.name === name)[0] || {};
       const gwSearchWb = gwPick(gateway.search_providers, 'workbuddy');
+      const gwSearchAgentic = gwPick(gateway.search_providers, 'agentic');
       const gwSearchLocal = gwPick(gateway.search_providers, 'local-engines');
       const gwFetchWb = gwPick(gateway.fetch_providers, 'workbuddy');
       const gwFetchLocal = gwPick(gateway.fetch_providers, 'local-http');
       const gwSearchWbBox = document.getElementById('setSearchWorkbuddy');
       if(gwSearchWbBox) gwSearchWbBox.checked = !!gwSearchWb.enabled;
+      const gwSearchAgenticBox = document.getElementById('setSearchAgentic');
+      if(gwSearchAgenticBox) gwSearchAgenticBox.checked = !!gwSearchAgentic.enabled;
       const gwSearchLocalBox = document.getElementById('setSearchLocal');
       if(gwSearchLocalBox) gwSearchLocalBox.checked = !!gwSearchLocal.enabled;
       const gwFetchWbBox = document.getElementById('setFetchWorkbuddy');
@@ -23423,6 +23432,10 @@ async function saveWebGateway(){
         name: 'workbuddy', enabled: on('setSearchWorkbuddy'),
         priority: 10, fallback: true, realm: val('setWorkbuddyRealm') || 'all',
         allowed_uids: pickedAccounts
+      }),
+      Object.assign({}, prevPick(prev.search_providers, 'agentic'), {
+        name: 'agentic', enabled: on('setSearchAgentic'), priority: 15, fallback: true,
+        realm: val('setWorkbuddyRealm') || 'all', allowed_uids: pickedAccounts
       }),
       Object.assign({}, prevPick(prev.search_providers, 'local-engines'), {
         name: 'local-engines', enabled: on('setSearchLocal'), priority: 20, fallback: true
