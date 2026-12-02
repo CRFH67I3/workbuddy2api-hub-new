@@ -14268,7 +14268,7 @@ def merge_catalog(primary, realm=None, extras=False, source=None):
             # propagate immediately without code releases. Keep the #774 guard
             # for stale local cache / legacy files (and direct callers that
             # omit source).
-            if (source != "remote"
+            if (source not in ("remote", "archive")
                     and credits_is_free(live.get("credits"))
                     and base.get("credits")
                     and not credits_is_free(base.get("credits"))):
@@ -14389,7 +14389,7 @@ def fetch_models(realm=None):
             if c["data"] and time.time() - c["at"] < 300:
                 return c["data"]
         live, extras, source = curated_live_sources(r)
-        if not live and r in ("intl", "all"):
+        if not live and r in ("intl", "all") and _catalog_remote_enabled():
             # The narrow endpoint is not the desktop catalogue, so it keeps the
             # old whitelist behaviour: only names the order table knows.
             live = [(m, {}) for m in fetch_endpoint_models()]
@@ -15003,6 +15003,8 @@ def catalog_daily_pass(now=None):
     同样的 realm 隔离），失败保留旧数据。没有可用账号的 realm 静默跳过——
     不是错误，等有账号了下一轮再看，也不留日志噪声。
     """
+    if not _catalog_remote_enabled():
+        return []
     done = []
     for realm in catalog_daily_due(now):
         if POOL is None or representative_account(
@@ -15081,6 +15083,39 @@ def read_cached_remote_catalog(realm):
     return parse_remote_catalog(payload)
 
 
+def _catalog_remote_enabled():
+    """WB_PROXY_CATALOG_REMOTE gate: off/0/false/no disables every automatic
+    upstream catalog fetch (request-triggered, startup warmup, daily loop,
+    endpoint fallback). Manual panel refresh is NOT gated."""
+    return os.environ.get("WB_PROXY_CATALOG_REMOTE", "").strip().lower() not in (
+        "0", "false", "no", "off")
+
+
+def read_archived_remote_catalog(realm):
+    """(ids, meta) from the gateway's own persisted copy of the last
+    successful /v3/config response (see persist_remote_catalog). Used only
+    when the remote gate is off, so the deployment keeps serving the last
+    real remote catalogue without new upstream calls."""
+    if realm == "all":
+        first = read_archived_remote_catalog("intl")
+        second = read_archived_remote_catalog("cn")
+        if not first:
+            return second
+        if not second:
+            return first
+        ids = list(first[0]) + [m for m in second[0] if m not in set(first[0])]
+        meta = dict(second[1])
+        meta.update(first[1])
+        return ids, meta
+    try:
+        with open(catalog_cache_path(realm), encoding="utf-8") as fh:
+            payload = json.load(fh)
+    except Exception:
+        return None
+    wb_tiers.ingest(realm, payload)
+    return parse_remote_catalog(payload)
+
+
 def curated_live_sources(realm):
     """(entries, extras, source) for the realm's live catalogue, already curated.
 
@@ -15094,10 +15129,18 @@ def curated_live_sources(realm):
     配置文件」分开说；None = 哪里都没拿到。
     """
     remote = None
-    try:
-        remote = fetch_remote_product_config(realm)
-    except Exception as exc:
-        log("remote catalog: %s failed (%s)" % (realm, exc))
+    if _catalog_remote_enabled():
+        try:
+            remote = fetch_remote_product_config(realm)
+        except Exception as exc:
+            log("remote catalog: %s failed (%s)" % (realm, exc))
+    else:
+        archived = read_archived_remote_catalog(realm)
+        if archived:
+            ids, meta = archived
+            return ([(mid, meta.get(mid) or {})
+                    for mid in curate_remote_catalog(realm, ids, meta)],
+                    True, "archive")
     if remote:
         ids, meta = remote
         return ([(mid, meta.get(mid) or {})
