@@ -1,3 +1,18 @@
+## v2.3.10
+
+- **新增远程模型目录自动拉取开关（[PR #61](https://github.com/niyouqianma/workbuddy2api-hub/pull/61) / [#60](https://github.com/niyouqianma/workbuddy2api-hub/issues/60)，感谢 [@Ethan-ai889](https://github.com/Ethan-ai889)）**：
+  - [`wb_proxy.py`](../wb_proxy.py) 新增 `WB_PROXY_CATALOG_REMOTE` 环境变量（`0/false/no/off` 关闭启动预热、请求触发、每日兜底与 `/v1/models` 回退的自动上游 `/v3/config` 请求；面板手动刷新不受影响），关闭时自动回放最近一次存档的 `catalog/product-config-<realm>.json`（`source == "archive"`）。
+  - 补全 `read_archived_remote_catalog()` / `read_cached_remote_catalog()` 对 `_intl_live_model_ids` 与 `_catalog_raw` 的水合，避免关闭远程拉取重启后国际版免费原版模型（如 `deepseek-v4.1-flash`）退回 `-sg` 付费别名；新增 [`tests/_test_catalog_remote_switch.py`](../tests/_test_catalog_remote_switch.py)。
+- **修复 `settings.json` 损坏或 UTF-8 BOM 导致回退 `admin` 默认密码与整文件被覆盖（[#62](https://github.com/niyouqianma/workbuddy2api-hub/issues/62)）**：
+  - [`wb_settings.py`](../wb_settings.py) 改用 `utf-8-sig` 读取（兼容 Windows 记事本带 BOM 保存的 JSON），解析失败或顶层非对象时不再静默当成空配置：对同一文件状态仅保留一份 `.corrupt-<时间戳>` 备份，记录 `settings_load_error()`，`panel_password_is_default()` 返回 `False`，`verify_panel_password()` 拒绝回退默认密码 `admin`，且所有写入路径（`save` / `ensure_launcher_key` / 各 setter）统一抛出 `SettingsCorrupt` 拒绝覆盖原文件；正常覆盖写入前保留滚动备份 `.bak`。
+  - [`wb_proxy.py`](../wb_proxy.py) 在启动、`ensure_launcher_key()`、`/panel/status`、`/health`、`runtime_settings_view()`、`/panel/login`、`/panel/password` 及 `/settings/save` 等写入口接入 `SettingsCorrupt` 防护与 `settings_parse_error` 状态暴露；新增 [`tests/_test_settings_corrupt.py`](../tests/_test_settings_corrupt.py)。
+- **修复 TLS 桥 `CONNECT` 超时误杀健康 Go/uTLS 桥接进程（[#63](https://github.com/niyouqianma/workbuddy2api-hub/issues/63)）**：
+  - [`wb_upstream_pool.py`](../wb_upstream_pool.py) 的 `_connect_via_tls_bridge()` 在 `sock.sendall` / `sock.recv(1)` 阶段优先捕获 `socket.timeout`，抛出 `TlsBridgeConnectError("bridge_connect_timeout", False)`，在 `auto` 模式下仅对当前超时请求回退 Python、不再误标 `bridge_unavailable=True` 永久禁用健康的本地桥；新增 [`tests/_test_bridge_connect_timeout.py`](../tests/_test_bridge_connect_timeout.py)。
+- **修复额度扫描 401 未标失效与日志 SQLite 异常退出状态残留（[#64](https://github.com/niyouqianma/workbuddy2api-hub/issues/64)）**：
+  - [`wb_quota_scan.py`](../wb_quota_scan.py) 在探测返回 HTTP 401 / Unauthorized 时置位 `account.auth_failed_401 = True`（排除 429 与网络超时/重置），让调度器保活在 JWT 未到过期窗口前即可主动尝试刷新或标失效；新增 [`tests/_test_quota_scan_401.py`](../tests/_test_quota_scan_401.py)。
+  - [`wb_logstore.py`](../wb_logstore.py) 为异步队列增加有界上限 `_QUEUE_MAX = 8192` 与非阻塞入队，修复工作线程异常退出时未重置 `_enabled` / `_thread`、未唤醒等待查询线程以及 `configure()` 持锁 `join` 潜在死锁；新增 [`tests/_test_logstore_resilience.py`](../tests/_test_logstore_resilience.py)。
+- **全量测试**：**346 个套件：261 个 Python + 85 个 JS，346 passed, 0 failed, 0 skipped**。
+
 ## v2.3.9
 
 - **修复面板修改密码触发 401 踢出登录的竞态与错误提示吞没问题**：

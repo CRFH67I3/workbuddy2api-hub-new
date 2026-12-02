@@ -36,6 +36,7 @@ import math
 import os
 import queue
 import random
+import secrets
 # 单请求体上限。默认值从 50MB 收紧到 16MB，是「内存护栏」：body 先整体读成 bytes、
 # 再 decode 成 str、再 json.loads 成对象，实测 50MB body 的 decode+parse 峰值约
 # 109MB、单请求峰值约 160MB；而读 body 发生在 chat 信号量 acquire 之前、线程数又
@@ -13485,7 +13486,8 @@ def runtime_settings_view():
         "accounts_dir": ACCOUNTS_DIR,
         "usage_dir": USAGE_DIR,
         "settings_file": wb_settings.settings_path(ACCOUNTS_DIR),
-"version": "2.3.9",
+        "settings_parse_error": wb_settings.settings_load_error(ACCOUNTS_DIR),
+"version": "2.3.10",
     }
 def current_account():
     """Account used for display purposes (health / usage summaries)."""
@@ -15061,6 +15063,19 @@ def persist_remote_catalog(realm, payload):
         log("catalog cache: %s persist failed (%s)" % (realm, exc))
 
 
+def _ingest_catalog_payload(realm, payload):
+    """Ingest tiers/raw/live-id state from a parsed /v3/config payload."""
+    wb_tiers.ingest(realm, payload)
+    _catalog_raw[realm] = payload
+    parsed = parse_remote_catalog(payload)
+    if realm == "intl" and parsed and parsed[0]:
+        global _intl_live_model_ids
+        _intl_live_model_ids = frozenset(
+            str(m or "").strip().lower() for m in parsed[0] if str(m or "").strip()
+        )
+    return parsed
+
+
 def read_cached_remote_catalog(realm):
     """(ids, meta) from the desktop cache file, parsed like the remote."""
     if realm == "all":
@@ -15079,8 +15094,7 @@ def read_cached_remote_catalog(realm):
             payload = json.load(fh)
     except Exception:
         return None
-    wb_tiers.ingest(realm, payload)
-    return parse_remote_catalog(payload)
+    return _ingest_catalog_payload(realm, payload)
 
 
 def _catalog_remote_enabled():
@@ -15112,8 +15126,7 @@ def read_archived_remote_catalog(realm):
             payload = json.load(fh)
     except Exception:
         return None
-    wb_tiers.ingest(realm, payload)
-    return parse_remote_catalog(payload)
+    return _ingest_catalog_payload(realm, payload)
 
 
 def curated_live_sources(realm):
@@ -24033,7 +24046,7 @@ class Handler(BaseHTTPRequestHandler):
             super().finish()
         except (ConnectionResetError, BrokenPipeError, ConnectionAbortedError):
             pass
-    server_version = "wb-proxy/2.3.9"
+    server_version = "wb-proxy/2.3.10"
     def log_message(self, fmt, *args):
         # 静默过滤前端看板高频定时心跳的正常 200 GET 请求（/logs、/usage、/accounts 轮询等）
         # 避免自增死循环刷屏与日志污染。遇 4xx/5xx 异常或所有非 GET 业务操作依然如实记录。
@@ -25125,6 +25138,9 @@ class Handler(BaseHTTPRequestHandler):
         }
         if not crypto_ok:
             info["crypto_error"] = crypto_reason
+        settings_err = wb_settings.settings_load_error(ACCOUNTS_DIR)
+        if settings_err:
+            info["settings_parse_error"] = settings_err
         # Whether a key exists is not a secret; its value never leaves the
         # process, and the settings endpoint only reports a masked form.
         info["api_key_set"] = bool(API_KEY)
@@ -25493,6 +25509,7 @@ class Handler(BaseHTTPRequestHandler):
         # are actually servable (issue #667).
         info.update(pool_readiness())
         info["api_key_required"] = auth_required()
+        info["settings_parse_error"] = wb_settings.settings_load_error(ACCOUNTS_DIR)
         try:
             cfg = wb_codearts.load_config(ACCOUNTS_DIR)
             codearts = {"configured": wb_codearts.configured_config(cfg),
@@ -28337,10 +28354,25 @@ class Handler(BaseHTTPRequestHandler):
         })
 
     def _handle_settings_save(self):
-        """Persist panel-managed settings from the web settings tab."""
+        """Persist panel-managed settings cleanly, refusing writes to corrupt settings.json."""
         payload = self._payload_or_error()
         if payload is None:
             return
+        settings_err = wb_settings.settings_load_error(ACCOUNTS_DIR)
+        if settings_err:
+            return self._error(
+                409,
+                "settings.json 解析失败 (%s)，已拒绝覆盖原文件；损坏备份位于 %s"
+                % (settings_err["error"], settings_err["backup"] or settings_err["path"]),
+                "settings_corrupt",
+            )
+        try:
+            return Handler._apply_settings_save(self, payload)
+        except wb_settings.SettingsCorrupt as exc:
+            return self._error(409, str(exc), "settings_corrupt")
+
+    def _apply_settings_save(self, payload):
+        """Persist panel-managed settings from the web settings tab."""
         reply = {}
         if "api_keys" in payload:
             raw = payload.get("api_keys")
@@ -28757,8 +28789,8 @@ class Handler(BaseHTTPRequestHandler):
             password = payload.get("panel_password") or ""
             try:
                 valid = wb_settings.verify_panel_password(ACCOUNTS_DIR, password)
-            except wb_settings.PanelPasswordCryptoError as exc:
-                log("panel      : crypto failure verifying password: %s" % exc)
+            except (wb_settings.PanelPasswordCryptoError, wb_settings.SettingsCorrupt) as exc:
+                log("panel      : failed verifying password: %s" % exc)
                 return self._error(500, str(exc), "server_error")
             if not valid:
                 return self._error(401, "invalid panel password",
@@ -29306,7 +29338,10 @@ class Handler(BaseHTTPRequestHandler):
                 entry = wb_settings._clean_slot_entry(item)
                 if entry is not None:
                     cleaned.append(entry)
-            saved = wb_settings.set_proxy_slots(ACCOUNTS_DIR, cleaned)
+            try:
+                saved = wb_settings.set_proxy_slots(ACCOUNTS_DIR, cleaned)
+            except wb_settings.SettingsCorrupt as exc:
+                return self._error(409, str(exc), "settings_corrupt")
             if POOL:
                 # A slot may have been removed: unbind anyone still naming it
                 # before recomputing, so a stale id cannot survive.
@@ -29843,7 +29878,10 @@ class Handler(BaseHTTPRequestHandler):
         if not isinstance(models, list):
             return self._error(400, "models must be a list",
                                "invalid_request_error")
-        selection = wb_settings.set_agent_model_selection(ACCOUNTS_DIR, models)
+        try:
+            selection = wb_settings.set_agent_model_selection(ACCOUNTS_DIR, models)
+        except wb_settings.SettingsCorrupt as exc:
+            return self._error(409, str(exc), "settings_corrupt")
         log("agents model selection: %d model(s)" % len(selection),
             tag="agents")
         return self._json(200, {
@@ -29874,8 +29912,8 @@ class Handler(BaseHTTPRequestHandler):
             password = str(payload.get("password") or "")
             try:
                 valid = wb_settings.verify_panel_password(ACCOUNTS_DIR, password)
-            except wb_settings.PanelPasswordCryptoError as exc:
-                log("panel      : crypto failure verifying password: %s" % exc)
+            except (wb_settings.PanelPasswordCryptoError, wb_settings.SettingsCorrupt) as exc:
+                log("panel      : failed verifying password: %s" % exc)
                 return self._error(500, str(exc), "server_error")
             if not valid:
                 with _login_lock:
@@ -29902,8 +29940,8 @@ class Handler(BaseHTTPRequestHandler):
             new = str(payload.get("new") or "")
             try:
                 valid = wb_settings.verify_panel_password(ACCOUNTS_DIR, current)
-            except wb_settings.PanelPasswordCryptoError as exc:
-                log("panel      : crypto failure verifying current password: %s" % exc)
+            except (wb_settings.PanelPasswordCryptoError, wb_settings.SettingsCorrupt) as exc:
+                log("panel      : failed verifying current password: %s" % exc)
                 return self._error(500, str(exc), "server_error")
             if not valid:
                 return self._error(401, "current password is wrong", "invalid_request_error")
@@ -29911,8 +29949,8 @@ class Handler(BaseHTTPRequestHandler):
                 return self._error(400, "new password must be at least 4 characters", "invalid_request_error")
             try:
                 wb_settings.set_panel_password(ACCOUNTS_DIR, new)
-            except wb_settings.PanelPasswordCryptoError as exc:
-                log("panel      : crypto failure setting password: %s" % exc)
+            except (wb_settings.PanelPasswordCryptoError, wb_settings.SettingsCorrupt) as exc:
+                log("panel      : failed setting password: %s" % exc)
                 return self._error(500, str(exc), "server_error")
             log("panel      : password changed")
             current_tok = self._panel_token()
@@ -33076,11 +33114,28 @@ def _bootstrap_runtime(args):
     # 条日志与后续行落在两个时区里。关着的时候 wb_time 全是直通，行为与上游
     # 完全一致。
     configure_timezone()
+    settings_err = wb_settings.settings_load_error(ACCOUNTS_DIR)
+    if settings_err:
+        log(
+            "ERROR: settings.json 解析失败 (%s)，已保留损坏备份于 %s；修复前将拒绝写入覆盖与默认密码回退"
+            % (settings_err["error"], settings_err["backup"] or settings_err["path"]),
+            level="ERROR",
+            tag="settings",
+        )
     # LAN mode must not ship a known key: the gateway spends the account's own
     # upstream quota, so a guessable default lets anyone on the network drain
     # it. Generate one on first use, persist it, and reuse it afterwards.
     if args.lan and not API_KEY:
-        API_KEY, api_key_generated = wb_settings.ensure_launcher_key(ACCOUNTS_DIR)
+        try:
+            API_KEY, api_key_generated = wb_settings.ensure_launcher_key(ACCOUNTS_DIR)
+        except wb_settings.SettingsCorrupt as exc:
+            log(
+                "ERROR: %s；本次启动改用仅内存临时密钥" % exc,
+                level="ERROR",
+                tag="settings",
+            )
+            API_KEY = "wb-" + secrets.token_urlsafe(24)
+            api_key_generated = True
     # A key saved from the panel wins over an auto-generated LAN key so a
     # change made in the browser survives a restart of the .bat file. An
     # explicit --api-key on the command line still takes precedence.
@@ -33099,7 +33154,7 @@ def _bootstrap_runtime(args):
         try:
             wb_settings.set_panel_password(ACCOUNTS_DIR, args.panel_password)
             log("panel      : password set from --panel-password")
-        except wb_settings.PanelPasswordCryptoError as exc:
+        except (wb_settings.PanelPasswordCryptoError, wb_settings.SettingsCorrupt) as exc:
             log("panel      : failed to set password from --panel-password: %s" % exc)
             raise SystemExit("Cannot start: the requested panel password could not be set.") from exc
     elif wb_settings.panel_password_is_default(ACCOUNTS_DIR):
