@@ -2378,6 +2378,8 @@ class Account(object):
                 headers["X-No-Enterprise-Id"] = "1"
             if self.realm == "cn":
                 headers["X-Product"] = "SaaS"
+            if wb_identity.normalize_product(self.product) == wb_identity.PRODUCT_DESKTOP:
+                headers.update(wb_identity.desktop_client_headers(self.realm))
             # 官方 CLI 全包没有设备 token 逻辑，CLI 身份一律不发。
             device_token = self._device_token() if not self.is_cli_identity() else ""
             if device_token:

@@ -364,17 +364,21 @@ MCP_PATH = "/mcp"
 #: MCP 的 initialize 会把这整段塞给客户端，所以它要能独立看懂：讲清能用什么、
 #: 哪一步要花钱、产物多久失效。写得像给同事留的便条，而不是 API 文档摘要。
 MCP_INSTRUCTIONS = """\
-本网关把 WorkBuddy 的生图 / 改图 / 生视频能力包装成 MCP 工具，鉴权与 REST 相同
+本网关把 WorkBuddy 的生图 / 改图 / 生视频与只读额度预检能力包装成 MCP 工具，鉴权与 REST 相同
 （Authorization: Bearer <网关 API Key>）。
 
 用法要点：
 1. 先用 list_generation_models 看当前区有哪些模型、各自约束与实测单价。
-2. generate_image / edit_image 是同步调用，一次约 5.7 积分/张，返回 COS 签名 URL
+2. 长任务开跑前可调用只读预检工具：
+   - get_credit_balance：读取本地缓存的账户积分余额汇总（balance=null 表示尚无有效快照，不代表 0）；
+   - get_model_remaining：读取本地 24h 滚动模型剩余额度估算与可用/冷却账号分布（model 支持小写子串匹配）。
+   两个预检工具均只读本地缓存、不发上游请求、不消耗积分。
+3. generate_image / edit_image 是同步调用，一次约 5.7 积分/张，返回 COS 签名 URL
    （约 24 小时失效），要长期保留请及时下载；需要二进制就传 response_format=b64_json。
-3. generate_video 默认立即返回任务号（202），再用 get_video_task 轮询；传 wait=true
+4. generate_video 默认立即返回任务号（202），再用 get_video_task 轮询；传 wait=true
    才阻塞到出片（可能几十秒到几分钟，一条 5 秒视频约 57~129 积分）。
-4. 模型名使用该出口的上游真实 id；出口由 API Key 绑定或面板默认出口决定。
-5. strip_watermark 是**本地后处理**，不消耗上游积分，但要求画面底部本来就有一条
+5. 模型名使用该出口的上游真实 id；出口由 API Key 绑定或面板默认出口决定。
+6. strip_watermark 是**本地后处理**，不消耗上游积分，但要求画面底部本来就有一条
    纯白留白（生图常见的水印区）。没有留白会回 422 并给出实测数字，这时先用
    edit_image 把画面下方约 1/3 涂成纯白，再来裁。
 
@@ -13487,7 +13491,7 @@ def runtime_settings_view():
         "usage_dir": USAGE_DIR,
         "settings_file": wb_settings.settings_path(ACCOUNTS_DIR),
         "settings_parse_error": wb_settings.settings_load_error(ACCOUNTS_DIR),
-"version": "2.4.0",
+"version": "2.4.1",
     }
 def current_account():
     """Account used for display purposes (health / usage summaries)."""
@@ -14701,6 +14705,9 @@ def remote_config_headers(account, realm, ua=None):
         "Authorization": "Bearer " + account.access_token,
         "X-User-Id": account.uid,
     }
+    if wb_identity.normalize_product(
+            getattr(account, "product", wb_identity.PRODUCT_DESKTOP)) == wb_identity.PRODUCT_DESKTOP:
+        headers.update(wb_identity.desktop_client_headers(realm))
     # 静态 API Key 必须额外带 X-API-Key：只发 Authorization 时上游下发 54 条
     # 而不是 56 条，且 HTTP 仍是 200、没有任何提示（实测）。少的四条正是
     # glm-5.2-aicc / glm-5.3-flashx / kimi-k3-2 / minimax-m3-pay。
@@ -15421,10 +15428,10 @@ SANITIZE_IDENTITY_REPLACEMENT = "You are a helpful AI assistant."
 #
 # 只锚定这一句：句子之外的同名品牌、路径、包名都不受影响。
 SANITIZE_DSH_GUI_RE = re.compile(
-    r"(?i)(You are interacting with the user through the "
-    r"DeepSeek[ \t]+Harness[ \t]+Web[ \t]+GUI)"
+    r"(?i)(You are interacting with the user through the )"
+    r"DeepSeek[ \t]+Harness([ \t]+Web[ \t]+GUI)"
     r" whose URL the runtime context names\.")
-SANITIZE_DSH_GUI_REPLACEMENT = r"\1 whose URL is named in the runtime context."
+SANITIZE_DSH_GUI_REPLACEMENT = r"\1DeepSeek\2 whose URL is named in the runtime context."
 SANITIZE_DSH_GUI_LOWER = "whose url the runtime context names"
 # 文件引用段（#683）：官方插件 @deepseek-ai/dsh-file-reference 注入的
 # FILE_REFERENCE_PROMPT 整段命中同一套「A 句 + B 句连续出现」判据，
@@ -15468,9 +15475,10 @@ SANITIZE_BARE_HDR_LOWER = SANITIZE_BILLING_HDR_NAMES[0]
 SANITIZE_BILLING_LOWER = tuple(name.lower() for name in SANITIZE_BILLING_HDR_NAMES)
 SANITIZE_OMO_JUNIOR_LOWER = SANITIZE_OMO_JUNIOR_RE.pattern.lower()
 SANITIZE_IDENTITY_LOWER = SANITIZE_IDENTITY_VERBS
-def has_fingerprint(text, identity=True, billing=True):
+def has_fingerprint(text, identity=True, billing=True, brand=None):
     if not isinstance(text, str) or not text:
         return False
+    brand = identity if brand is None else bool(brand)
     # 三个特例字符几乎从不出现：先做三次 C 速度探测，命中才走归一化副本，
     # 常规文本只付一次 lower()。
     if "\u0130" in text or "\u0131" in text or "\u017f" in text:
@@ -15496,8 +15504,8 @@ def has_fingerprint(text, identity=True, billing=True):
     if (SANITIZE_TRAECODE_LOWER in low
             and SANITIZE_TRAECODE_RE.search(text) is not None):
         return True
-    # 品牌词缩减：`harness` 是廉价前置筛，真命中交给正则。
-    if (SANITIZE_BRAND_LOWER in low
+    # 品牌词缩减：仅在身份提示词作用域（system/developer）或显式开启时启用。
+    if (brand and SANITIZE_BRAND_LOWER in low
             and SANITIZE_BRAND_RE.search(text) is not None):
         return True
     # GUI 描述段：先做一次字面量探测，命中才走正则。
@@ -15612,7 +15620,7 @@ def sanitize_billing_metadata_prefix(text):
     return "".join(lines[end:]).strip()
 
 
-def sanitize_message_text(text, identity=True, billing=False):
+def sanitize_message_text(text, identity=True, billing=False, brand=None):
     """Sanitize one message text without applying legacy broad header cleanup.
 
     The unscoped ``sanitize_text`` entry point remains available for existing
@@ -15620,16 +15628,17 @@ def sanitize_message_text(text, identity=True, billing=False):
     metadata can only be removed in system/developer messages and only from a
     fully recognisable leading block.
     """
-    cleaned = sanitize_text(text, identity=identity, billing=False)
+    cleaned = sanitize_text(text, identity=identity, billing=False, brand=brand)
     if billing:
         cleaned = sanitize_billing_metadata_prefix(cleaned)
     return cleaned
 
 
-def sanitize_text(text, identity=True, billing=True):
+def sanitize_text(text, identity=True, billing=True, brand=None):
     if not isinstance(text, str) or not text:
         return text
-    if not has_fingerprint(text, identity=identity, billing=billing):
+    brand = identity if brand is None else bool(brand)
+    if not has_fingerprint(text, identity=identity, billing=billing, brand=brand):
         return text
     # Keep the rewrite deliberately narrow: do not globally remove
     # "OhMyOpenCode" or "Sisyphus-Junior", because either token alone is
@@ -15645,11 +15654,11 @@ def sanitize_text(text, identity=True, billing=True):
         # Trae（TraeCode）自述句：只删 "in TraeCode" 这段渠道指纹。
         text = SANITIZE_TRAECODE_RE.sub(SANITIZE_TRAECODE_REPLACEMENT, text)
         text = SANITIZE_IDENTITY_RE.sub(SANITIZE_IDENTITY_REPLACEMENT, text)
-        # GUI 描述段单独一条规则：锚定整句，只调整句尾语序。
+        # GUI 描述段单独一条规则：锚定整句并同步缩减句中品牌词。
         text = SANITIZE_DSH_GUI_RE.sub(SANITIZE_DSH_GUI_REPLACEMENT, text)
         # 文件引用段：只补一个词，打断整段连续匹配。
         text = SANITIZE_DSH_FILEREF_RE.sub(SANITIZE_DSH_FILEREF_REPLACEMENT, text)
-        # 品牌词缩减放在最后：GUI 规则还认全名，先让它匹配原文。
+    if brand:
         text = SANITIZE_BRAND_RE.sub(SANITIZE_BRAND_REPLACEMENT, text)
     for old, new in SANITIZE_REWRITES:
         text = text.replace(old, new)
@@ -15670,16 +15679,17 @@ def sanitize_text(text, identity=True, billing=True):
     return text.strip()
 
 
-def sanitize_content(content, identity=True, billing=False):
+def sanitize_content(content, identity=True, billing=False, brand=None):
     if isinstance(content, str):
-        return sanitize_message_text(content, identity=identity, billing=billing)
+        return sanitize_message_text(
+            content, identity=identity, billing=billing, brand=brand)
     if isinstance(content, list):
         out = []
         for part in content:
             if isinstance(part, dict) and part.get("type") == "text" and "text" in part:
                 p = dict(part)
                 p["text"] = sanitize_message_text(
-                    p["text"], identity=identity, billing=billing)
+                    p["text"], identity=identity, billing=billing, brand=brand)
                 if billing and not p["text"]:
                     continue
                 out.append(p)
@@ -15711,7 +15721,7 @@ def sanitize_tools(tools):
             desc = fn.get("description")
             if isinstance(desc, str):
                 fn["description"] = sanitize_text(
-                    desc, identity=True, billing=False)
+                    desc, identity=True, billing=False, brand=False)
             item["function"] = fn
         out.append(item)
     return out
@@ -15763,13 +15773,16 @@ def sanitize_messages(messages):
             # assistant 历史里的身份句同样是已确认的指纹（#574：同一句放在
             # assistant 里 400/400/400，放在 user 里 200/200/200）。user / tool
             # 仍是用户数据，不改写。
+            is_system = item.get("role") in ("system", "developer")
             identity = item.get("role") in ("system", "developer", "assistant")
-            billing = item.get("role") in ("system", "developer")
+            billing = is_system
+            brand = is_system
             if "content" in item and not preserve_tool_result:
                 before = item.get("content")
                 item["content"] = sanitize_content(item["content"],
                                                    identity=identity,
-                                                   billing=billing)
+                                                   billing=billing,
+                                                   brand=brand)
                 # 整条 system 文本或文本块数组可能只有计费归因头；清洗后为空
                 # 就直接丢掉，避免把空 system 消息发给上游（空文本段会 400 /
                 # 11151）。图片等非文本块不参与这个判定。
@@ -18073,10 +18086,11 @@ class RateLimited(Exception):
     pool: the credential is fine, only the model is cooling down for a while."""
 
     def __init__(self, http_error=None, detail="", wait=60, message="",
-                 reset_at=None):
+                 reset_at=None, error_code=None):
         self.http_error = http_error
         self.detail = detail or ""
         self.wait = max(1, int(wait or 60))
+        self.error_code = error_code
         # 绝对重置时刻（epoch 秒）。wait 是「现在起还要等多久」，reset_at 是
         # 「什么时候恢复」——同一个窗口的两种说法，但只有后者在客户端排队、
         # 重试、或者把任务转给别的进程之后仍然成立。上游只在 6004 里给这个
@@ -18111,7 +18125,8 @@ def gateway_hint(status, message):
     if status == 413 and "payload too large" in lower:
         return ("single request body exceeds the gateway cap; reduce the request or "
                 "increase the limit in panel settings (or WB_MAX_PAYLOAD_BYTES before startup)")
-    if status == 503 and "concurrent chat limit" in lower:
+    if (status in (429, 503) and "concurrent chat limit" in lower) or (
+            status == 429 and ("pool_busy" in lower or "already serving" in lower)):
         return "gateway is busy at its concurrency limit; retry shortly"
     if ("11133" in lower or "model_param_invalid" in lower
             or "invalid request parameters" in lower):
@@ -19811,6 +19826,7 @@ def open_upstream(payload, session_key=None, target_realm=None, prebuilt_body=No
                         waited += 0.05
                         got = account_slot_acquire(account)
                     if not got:
+                        busy.add(account.uid)
                         account = None
             elif refresh_uid is not None:
                 account = pool_account(refresh_uid)
@@ -19825,6 +19841,7 @@ def open_upstream(payload, session_key=None, target_realm=None, prebuilt_body=No
                         waited += 0.05
                         got = account_slot_acquire(account)
                     if not got:
+                        busy.add(account.uid)
                         account = None
             else:
                 account = pick_account()
@@ -20442,8 +20459,8 @@ def open_upstream(payload, session_key=None, target_realm=None, prebuilt_body=No
         reason = ("every usable account is already serving %d concurrent "
                   "request(s) (account_max_concurrent=%d); retry shortly or "
                   "raise the cap" % (limit, limit))
-        raise RateLimited(None, reason, wait=1, message=reason,
-                          reset_at=time.time() + 1)
+        raise RateLimited(None, reason, wait=5, message=reason,
+                          reset_at=time.time() + 5, error_code="pool_busy")
     if (model and candidates
             and all(a.blocked_by_model_cooldown(model) for a in candidates)):
         # 全部候选都只差"这个模型的上游窗口恢复"：这是**等待**，不是故障。
@@ -24046,7 +24063,7 @@ class Handler(BaseHTTPRequestHandler):
             super().finish()
         except (ConnectionResetError, BrokenPipeError, ConnectionAbortedError):
             pass
-    server_version = "wb-proxy/2.4.0"
+    server_version = "wb-proxy/2.4.1"
     def log_message(self, fmt, *args):
         # 静默过滤前端看板高频定时心跳的正常 200 GET 请求（/logs、/usage、/accounts 轮询等）
         # 避免自增死循环刷屏与日志污染。遇 4xx/5xx 异常或所有非 GET 业务操作依然如实记录。
@@ -24496,12 +24513,13 @@ class Handler(BaseHTTPRequestHandler):
         if exc.detail and not custom:
             detail = " - " + exc.detail[:200]
         reset_at = rate_limit_reset_at(exc)
+        err_code = getattr(exc, "error_code", None) or 429
         if getattr(self, "_capture", None) is not None:
             # 内部复用（MCP tools/call）：同 _error，跳过 body 排空，只收形状。
             error = {
                 "message": text + detail + rate_limit_reset_note(reset_at),
                 "type": "rate_limit_error",
-                "code": 429,
+                "code": err_code,
                 "retry_after": wait,
             }
             if reset_at:
@@ -24515,7 +24533,7 @@ class Handler(BaseHTTPRequestHandler):
         error = {
             "message": text + detail + rate_limit_reset_note(reset_at),
             "type": "rate_limit_error",
-            "code": 429,
+            "code": err_code,
             "retry_after": wait,
         }
         if reset_at:
@@ -26838,6 +26856,40 @@ class Handler(BaseHTTPRequestHandler):
                     "required": ["task_id"],
                 },
             },
+            {
+                "name": "get_credit_balance",
+                "description": ("只读查询账户积分余额汇总（仅读本地缓存快照，不发上游请求、"
+                                "不扣积分；balance 为 null 表示暂无有效快照而非 0）。"),
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "realm": {
+                            "type": "string",
+                            "enum": ["cn", "intl", "codearts", "all"],
+                            "description": "出口：cn/intl/codearts/all；不给则按 Key 绑定或默认出口",
+                        },
+                    },
+                },
+            },
+            {
+                "name": "get_model_remaining",
+                "description": ("只读查询模型 24h 滚动剩余额度估算与账号可用分布"
+                                "（仅读本地缓存，不发上游请求、不扣积分）。"),
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "model": {
+                            "type": "string",
+                            "description": "模型名筛选（小写子串模糊匹配，如 deepseek-v4.1-flash）；不给返回全部模型",
+                        },
+                        "realm": {
+                            "type": "string",
+                            "enum": ["cn", "intl", "codearts", "all"],
+                            "description": "出口：cn/intl/codearts/all；不给则按 Key 绑定或默认出口",
+                        },
+                    },
+                },
+            },
         ]
         try:
             watermark_on = bool(wb_settings.watermark_config(ACCOUNTS_DIR)["enabled"])
@@ -26875,6 +26927,8 @@ class Handler(BaseHTTPRequestHandler):
             "generate_video": self._mcp_generate_video,
             "get_video_task": self._mcp_get_video_task,
             "strip_watermark": self._mcp_strip_watermark,
+            "get_credit_balance": self._mcp_get_credit_balance,
+            "get_model_remaining": self._mcp_get_model_remaining,
         }
         handler = handlers.get(name)
         if handler is None:
@@ -26895,6 +26949,114 @@ class Handler(BaseHTTPRequestHandler):
         if isinstance(realm, str) and realm.strip():
             query["realm"] = [realm.strip()]
         return self._capture_call(self._get_media_models, query)
+
+    def _mcp_resolve_preflight_realm(self, arguments):
+        """Resolve realm for read-only MCP preflight tools while enforcing Key binding."""
+        valid = ("cn", "intl", "codearts", "all")
+        raw_realm = arguments.get("realm")
+        bound = ""
+        try:
+            bound = str(self._key_realm() or "").strip().lower()
+        except Exception:
+            bound = ""
+        if raw_realm is not None:
+            if not isinstance(raw_realm, str):
+                raise wb_mcp.ToolError("realm 必须是字符串（cn/intl/codearts/all）")
+            req_realm = raw_realm.strip().lower()
+            if req_realm not in valid:
+                raise wb_mcp.ToolError("realm 只能是 cn、intl、codearts 或 all")
+            if bound and req_realm != bound:
+                raise wb_mcp.ToolError(
+                    "当前 API Key 已绑定到 %s 出口，不能查询 %s 出口" % (bound, req_realm)
+                )
+            return req_realm
+        return self._request_realm() or CURRENT_REALM
+
+    def _mcp_get_credit_balance(self, arguments):
+        """Read-only cached account credit balance summary (zero upstream calls)."""
+        realm = self._mcp_resolve_preflight_realm(arguments)
+        summary = credit_balance_summary(
+            realm, allowed_accounts=self._key_allowed_accounts())
+        return 200, summary
+
+    def _mcp_get_model_remaining(self, arguments):
+        """Read-only 24h rolling model remaining estimates from local cache."""
+        realm = self._mcp_resolve_preflight_realm(arguments)
+        raw_model = arguments.get("model")
+        if raw_model is not None and not isinstance(raw_model, str):
+            raise wb_mcp.ToolError("model 必须是字符串")
+        needle = str(raw_model or "").strip().lower()
+        allowed = self._key_allowed_accounts()
+        snap = remaining_usage() or {}
+        row_keys = (
+            "uid", "nickname", "realm", "model", "used", "budget",
+            "budget_min", "budget_max", "samples", "remaining", "used_pct",
+            "window_start", "window_iso", "reset_at", "reset_iso",
+            "cooling", "estimated",
+        )
+        filtered_rows = []
+        totals = {}
+        for row in snap.get("rows") or []:
+            if not isinstance(row, dict):
+                continue
+            row_uid = row.get("uid")
+            if allowed is not None and row_uid not in allowed:
+                continue
+            row_realm = str(row.get("realm") or "")
+            if realm != "all" and row_realm != realm:
+                continue
+            row_model = str(row.get("model") or "")
+            if needle and needle not in row_model.lower():
+                continue
+            copied = {k: row.get(k) for k in row_keys if k in row}
+            filtered_rows.append(copied)
+
+            agg = totals.get((row_realm, row_model))
+            if agg is None:
+                agg = totals[(row_realm, row_model)] = {
+                    "realm": row_realm,
+                    "model": row_model,
+                    "total_remaining": None,
+                    "budget": row.get("budget"),
+                    "pairs": 0,
+                    "available": 0,
+                    "cooling": 0,
+                    "unknown": 0,
+                    "estimated": 0,
+                }
+            agg["pairs"] += 1
+            if row.get("cooling"):
+                agg["cooling"] += 1
+            if row.get("estimated"):
+                agg["estimated"] += 1
+            rem = row.get("remaining")
+            if rem is None:
+                agg["unknown"] += 1
+            else:
+                agg["total_remaining"] = (agg["total_remaining"] or 0) + rem
+                if not row.get("cooling"):
+                    agg["available"] += 1
+
+        models = sorted(
+            totals.values(),
+            key=lambda m: (
+                m["total_remaining"] is None,
+                -(m["total_remaining"] or 0),
+                m["realm"],
+                m["model"],
+            ),
+        )
+        payload = {
+            "realm": realm,
+            "model_filter": needle or None,
+            "window_seconds": snap.get("window_seconds", LIMIT_WINDOW_SECONDS),
+            "generated_at": snap.get("generated_at"),
+            "generated_iso": snap.get("generated_iso"),
+            "estimated": any(bool(r.get("estimated")) for r in filtered_rows),
+            "models": models,
+            "rows": filtered_rows,
+        }
+        return 200, _redact_account_names(payload)
 
     def _mcp_image_payload(self, arguments, edit):
         prompt = arguments.get("prompt")
@@ -32331,9 +32493,11 @@ class Handler(BaseHTTPRequestHandler):
                 if not _chat_slots.acquire(timeout=CHAT_SLOT_WAIT_SECONDS):
                     message = ("gateway is at its concurrent chat limit "
                                "(%d in flight); retry shortly" % MAX_CONCURRENT_CHAT)
-                    record_error(payload.get("model") or "unknown", 503, message,
+                    record_error(payload.get("model") or "unknown", 429, message,
                                  stream=payload.get("stream"), key=self._key_id())
-                    return self._anthropic_error(503, message, "overloaded_error")
+                    return self._anthropic_rate_limited(
+                        RateLimited(None, message, wait=5, message=message,
+                                    reset_at=time.time() + 5, error_code="pool_busy"))
                 try:
                     return self._handle_messages(payload)
                 finally:
@@ -32342,8 +32506,13 @@ class Handler(BaseHTTPRequestHandler):
             # Take a slot for the duration; release it in finally so every early
             # return (including client disconnects) gives the slot back.
             if not _chat_slots.acquire(timeout=CHAT_SLOT_WAIT_SECONDS):
-                return self._error(503, "gateway is at its concurrent chat limit "
-                                        "(%d in flight); retry shortly" % MAX_CONCURRENT_CHAT)
+                message = ("gateway is at its concurrent chat limit "
+                           "(%d in flight); retry shortly" % MAX_CONCURRENT_CHAT)
+                record_error(payload.get("model") or "unknown", 429, message,
+                             stream=payload.get("stream"), key=self._key_id())
+                return self._rate_limited(
+                    RateLimited(None, message, wait=5, message=message,
+                                reset_at=time.time() + 5, error_code="pool_busy"))
             try:
                 return self._dispatch_chat_post(path, payload)
             finally:

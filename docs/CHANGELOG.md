@@ -1,3 +1,17 @@
+## v2.4.1
+
+- **国际版桌面端出站身份升级至 `5.11.7 / 2.176.0` 并携带 `X-Client-*` 三头**：
+  - [`wb_identity.py`](../wb_identity.py) 将 `DESKTOP_VERSION_INTL` 升至 `5.11.7`、`desktop_cli` 默认值升至 `2.176.0`（UA：`WorkBuddy/5.11.7 workbuddy-ai/5.11.7 CLI/2.176.0`），并新增 `desktop_client_headers(realm)` 为国际/国内桌面端出站（含 [`wb_accounts.py`](../wb_accounts.py) 计费路径与 [`wb_proxy.py`](../wb_proxy.py) `remote_config_headers()`）统一补充 `X-Client-Version`、`X-Client-Platform` 与 `X-Client-Product`（国内 `WorkBuddy`、国际 `workbuddy-ai`）。
+  - 同步更新 [`tests/_test_identity_versions.py`](../tests/_test_identity_versions.py)、[`tests/_test_product_persistence.py`](../tests/_test_product_persistence.py)、[`tests/_test_vscode_identity.py`](../tests/_test_vscode_identity.py) 与 [`tests/_test_restricted_403.py`](../tests/_test_restricted_403.py)。
+- **品牌词清洗作用域收窄至身份提示词**：
+  - [`wb_proxy.py`](../wb_proxy.py) 的 `has_fingerprint()`、`sanitize_text()`、`sanitize_message_text()`、`sanitize_content()` 新增 `brand` 控制位；`sanitize_messages()` 仅在 `system` / `developer` 角色开启全局品牌词缩减，并在 `SANITIZE_DSH_GUI_RE` 内完成 GUI 句内缩减，确保 `assistant` 历史 GUI 指纹仍受拦截保护的同时保留正常 `assistant` / `user` / `tool` 正文与 `sanitize_tools()` 工具描述中的 `"DeepSeek Harness"` 原文（[`tests/_test_sanitize_fingerprint.py`](../tests/_test_sanitize_fingerprint.py)）。
+- **全池在途并发占满统一返回 HTTP `429 pool_busy` + `Retry-After`**：
+  - [`wb_proxy.py`](../wb_proxy.py) `RateLimited` 新增 `error_code`（默认保持 `429`）；`open_upstream()` 全池账号并发占满（含固定账号等待超时）以及 `_chat_slots.acquire()` 超时均返回 HTTP `429`（`Retry-After: 5`、`error.code == "pool_busy"`、`error.type == "rate_limit_error"`），同步更新 `gateway_hint()` 与 [`tests/_test_account_concurrency.py`](../tests/_test_account_concurrency.py)，避免客户端将并发忙误当服务端 503 故障高频重试。
+- **新增 MCP 只读预检工具（[#67](https://github.com/niyouqianma/workbuddy2api-hub/issues/67)）**：
+  - [`wb_proxy.py`](../wb_proxy.py) 在现有 `POST /mcp` 新增 `get_credit_balance({realm?})`（复用 `credit_balance_summary()` 本地快照，无数据时保持 `balance: null`）与 `get_model_remaining({model?, realm?})`（复用 `remaining_usage()` 24h 滚动估算，支持 `model` 小写子串模糊匹配与 `cn`/`intl`/`codearts`/`all` 筛选），严格遵守 API Key 出口绑定、`_key_allowed_accounts()` 账号白名单与 `_redact_account_names()` 脱敏，零上游请求、不计费。
+  - 更新 `MCP_INSTRUCTIONS`、[`dashboard.html`](../dashboard.html) 的 `MCP_TOOLS_DOC`（8 个工具）、[`README.md`](../README.md) 与 [`tests/_test_dashboard_extensions.js`](../tests/_test_dashboard_extensions.js)，新增 [`tests/_test_mcp_preflight.py`](../tests/_test_mcp_preflight.py)。
+- **全量测试**：**349 个套件：264 个 Python + 85 个 JS，349 passed, 0 failed, 0 skipped**。
+
 ## v2.4.0
 
 - **新增 CodeArts 账号积分明细弹窗（[PR #66](https://github.com/niyouqianma/workbuddy2api-hub/pull/66)，感谢 [@Charlesmingquan](https://github.com/Charlesmingquan)）**：

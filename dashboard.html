@@ -21304,7 +21304,11 @@ const MCP_TOOLS_DOC = [
   { name: 'get_video_task', required: 'task_id',
     note: '查异步视频任务的进度、失败原因与产物地址。' },
   { name: 'strip_watermark', required: 'image',
-    note: '裁掉画面底部的纯白留白。本地后处理，不扣积分；需先开启本页上方的「图片去水印」。' }
+    note: '裁掉画面底部的纯白留白。本地后处理，不扣积分；需先开启本页上方的「图片去水印」。' },
+  { name: 'get_credit_balance', required: '—',
+    note: '只读预检：汇总本地缓存的账户积分余额（balance=null 表示尚无快照，不发上游请求、不扣积分）。' },
+  { name: 'get_model_remaining', required: '—',
+    note: '只读预检：查模型 24h 滚动剩余额度估算与可用账号分布，支持 model 小写子串与 realm 筛选，不扣积分。' }
 ];
 
 function mcpEndpointUrl(){
