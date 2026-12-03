@@ -17215,6 +17215,11 @@ def chat_usage_chunk(model, usage, chunk_id="chatcmpl-wb"):
     validate the chunk contract, gateways that bill from the stream) ignore a
     usage block riding on a choice-bearing chunk, so the block is hoisted out
     of the upstream frame and re-emitted here in that shape.
+
+    The spec allows ``choices: []`` there, but not every strict client accepts
+    it: Google Antigravity aborts the whole turn with "no choices in chunk".
+    A choice with an empty delta carries the same information and is accepted
+    by both kinds of parser — the usage block still rides along unmodified.
     """
     normalize_usage_cache_aliases(usage)
     return json.dumps({
@@ -17222,7 +17227,7 @@ def chat_usage_chunk(model, usage, chunk_id="chatcmpl-wb"):
         "object": "chat.completion.chunk",
         "created": int(time.time()),
         "model": model,
-        "choices": [],
+        "choices": [{"index": 0, "delta": {}, "finish_reason": None}],
         "usage": usage,
     }, ensure_ascii=False)
 
@@ -32748,6 +32753,21 @@ class Handler(BaseHTTPRequestHandler):
                         # chunk helpers below must use that same id too.
                         if isinstance(maybe, dict) and maybe.get("model"):
                             maybe["model"] = client_facing_model(self, model)
+                        # A usage-only upstream frame arrives as
+                        # {"choices": [], "usage": {...}}. The usage block was
+                        # hoisted out above and is re-emitted once after the
+                        # finish frame, so what is left here is an empty shell.
+                        # Forwarding it verbatim hands strict clients a chunk
+                        # with an empty choices array, which Google Antigravity
+                        # rejects with "no choices in chunk" - failing the turn
+                        # even though every content frame arrived intact. A
+                        # choice-less frame with no error payload carries no
+                        # content, so drop the shell.
+                        if isinstance(maybe, dict):
+                            maybe_choices = maybe.get("choices")
+                            if (isinstance(maybe_choices, list) and not maybe_choices
+                                    and not maybe.get("error")):
+                                continue
                         cleaned = clean_chunk(
                             json.dumps(maybe, ensure_ascii=False)
                             if isinstance(maybe, dict) else data)
