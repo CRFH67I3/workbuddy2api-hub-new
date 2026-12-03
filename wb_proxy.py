@@ -30090,6 +30090,9 @@ class Handler(BaseHTTPRequestHandler):
                 result = wb_codearts.checkin(cfg, uid)
                 wb_codearts.invalidate_overview()
                 return self._json(200, result)
+            if path == "/codearts/accounts/credits":
+                # 明细积分：套餐有效期 + 积分构成 + 活动积分到期（只读）。
+                return self._json(200, wb_codearts.credit_detail(cfg, uid))
             if not uid:
                 return self._error(400, "uid required", "invalid_request_error")
             if path == "/codearts/accounts/proxy":
