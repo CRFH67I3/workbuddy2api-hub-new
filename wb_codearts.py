@@ -2266,12 +2266,16 @@ class CodeArtsStream(object):
         if not self._finish_sent:
             yield self._chunk({}, "stop")
         if self._usage:
+            # ``choices: []`` is what the spec describes for a usage-only
+            # frame, but Google Antigravity rejects it outright ("no choices
+            # in chunk") and the whole turn fails. An empty delta is
+            # equivalent and survives both parser styles.
             yield ("data: " + json.dumps({
                 "id": "chatcmpl-codearts",
                 "object": "chat.completion.chunk",
                 "created": self._created,
                 "model": self.model,
-                "choices": [],
+                "choices": [{"index": 0, "delta": {}, "finish_reason": None}],
                 "usage": self._usage,
             }, ensure_ascii=False) + "\n\n").encode("utf-8")
         yield b"data: [DONE]\n\n"
