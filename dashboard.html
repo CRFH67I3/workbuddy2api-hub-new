@@ -13328,17 +13328,21 @@ function renderCodeartsAccounts(r){
   box.innerHTML = html;
 }
 
+let _codeartsCreditsSeq = 0;
+
 function codeartsCreditsDetail(uid){
   const m = document.getElementById("codeartsCreditsModal");
   const body = document.getElementById("codeartsCreditsBody");
   const who = document.getElementById("codeartsCreditsWho");
   if(!m || !body) return;
+  const seq = ++_codeartsCreditsSeq;
   const title = document.getElementById("codeartsCreditsTitle");
   if(title) title.textContent = "CodeArts 积分明细";
   if(who){ who.textContent = ""; who.title = uid || ""; }
   body.innerHTML = '<div class="empty">正在读取积分明细…</div>';
   m.classList.add("show");
   postJSON("/codearts/accounts/credits", {uid: uid}).then(function(r){
+    if(seq !== _codeartsCreditsSeq) return;
     const t = document.getElementById("codeartsCreditsTitle");
     if(t){
       const label = (r && (r.nickname || (r.uid || "").slice(0, 8))) || uid || "";
@@ -13346,12 +13350,14 @@ function codeartsCreditsDetail(uid){
     }
     renderCodeartsCredits(r || {});
   }).catch(function(e){
+    if(seq !== _codeartsCreditsSeq) return;
     body.innerHTML = '<div class="empty">读取失败：'
       + esc((e && e.message) || "未知错误") + '</div>';
   });
 }
 
 function closeCodeartsCredits(){
+  ++_codeartsCreditsSeq;
   const m = document.getElementById("codeartsCreditsModal");
   if(m) m.classList.remove("show");
 }

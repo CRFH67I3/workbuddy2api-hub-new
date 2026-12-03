@@ -13487,7 +13487,7 @@ def runtime_settings_view():
         "usage_dir": USAGE_DIR,
         "settings_file": wb_settings.settings_path(ACCOUNTS_DIR),
         "settings_parse_error": wb_settings.settings_load_error(ACCOUNTS_DIR),
-"version": "2.3.10",
+"version": "2.4.0",
     }
 def current_account():
     """Account used for display purposes (health / usage summaries)."""
@@ -24046,7 +24046,7 @@ class Handler(BaseHTTPRequestHandler):
             super().finish()
         except (ConnectionResetError, BrokenPipeError, ConnectionAbortedError):
             pass
-    server_version = "wb-proxy/2.3.10"
+    server_version = "wb-proxy/2.4.0"
     def log_message(self, fmt, *args):
         # 静默过滤前端看板高频定时心跳的正常 200 GET 请求（/logs、/usage、/accounts 轮询等）
         # 避免自增死循环刷屏与日志污染。遇 4xx/5xx 异常或所有非 GET 业务操作依然如实记录。
@@ -30090,11 +30090,11 @@ class Handler(BaseHTTPRequestHandler):
                 result = wb_codearts.checkin(cfg, uid)
                 wb_codearts.invalidate_overview()
                 return self._json(200, result)
+            if not uid:
+                return self._error(400, "uid required", "invalid_request_error")
             if path == "/codearts/accounts/credits":
                 # 明细积分：套餐有效期 + 积分构成 + 活动积分到期（只读）。
                 return self._json(200, wb_codearts.credit_detail(cfg, uid))
-            if not uid:
-                return self._error(400, "uid required", "invalid_request_error")
             if path == "/codearts/accounts/proxy":
                 result = wb_codearts.set_proxy_slot(
                     cfg, uid, payload.get("slot_id"))
@@ -32482,7 +32482,7 @@ class Handler(BaseHTTPRequestHandler):
                 upstream, model, fp, account, t_start, effort=effort)
 
     def _open_codearts_chat(self, payload, session_key):
-        """选号并打开 CodeArts 的 SSE 上游；返回 (stream, account, model)。"""
+        """选号并打开 CodeArts 的 SSE 上游；返回 (stream, account, model, effort)。"""
         cfg = wb_codearts.load_config(ACCOUNTS_DIR)
         if not wb_codearts.configured_config(cfg):
             # 本地配置问题，按 400 回：502 会让人以为上游坏了。

@@ -1,3 +1,12 @@
+## v2.4.0
+
+- **新增 CodeArts 账号积分明细弹窗（[PR #66](https://github.com/niyouqianma/workbuddy2api-hub/pull/66)，感谢 [@Charlesmingquan](https://github.com/Charlesmingquan)）**：
+  - [`wb_codearts.py`](../wb_codearts.py) 与 [`wb_proxy.py`](../wb_proxy.py) 新增只读端点 `POST /codearts/accounts/credits`，聚合并展示 `snap-manager/v1/statistics/plugin`（套餐名、状态、有效期 `start_date`/`end_date`、规格与四类积分构成：合计/基础套餐/按需/赠送）与 `/v1/ops/delivery?channel=IDE`（活动积分及到期时间），附 [`tests/_test_codearts_credit_detail.py`](../tests/_test_codearts_credit_detail.py)。
+  - [`dashboard.html`](../dashboard.html) 「CodeArts 账号」新增「明细积分」按钮与弹窗（按 `seq` 序号丢弃快速切换导致的过期响应），并在后端统一校验空 `uid` 返回 HTTP 400。
+- **修复 CodeArts 请求列表记录真实推理强度（[PR #65](https://github.com/niyouqianma/workbuddy2api-hub/pull/65)，感谢 [@Charlesmingquan](https://github.com/Charlesmingquan)）**：
+  - [`wb_proxy.py`](../wb_proxy.py) `_open_codearts_chat()` 改为返回 4 元组 `(stream, account, model, effort)`，取 `wb_codearts.build_chat_body()` 归一化后的 `reasoning_effort`；统一 `/v1/chat/completions`、`/v1/responses` 与 Anthropic `/v1/messages` 三条 CodeArts 分支透传真实 `effort`，修复此前 `/v1/responses` 与 `/v1/messages` 将 `model` 误当成 `effort`、`/v1/chat/completions` 未传 `effort` 的问题；新增 [`tests/_test_codearts_reasoning_effort.py`](../tests/_test_codearts_reasoning_effort.py)。
+- **全量测试**：**348 个套件：263 个 Python + 85 个 JS，348 passed, 0 failed, 0 skipped**。
+
 ## v2.3.10
 
 - **新增远程模型目录自动拉取开关（[PR #61](https://github.com/niyouqianma/workbuddy2api-hub/pull/61) / [#60](https://github.com/niyouqianma/workbuddy2api-hub/issues/60)，感谢 [@Ethan-ai889](https://github.com/Ethan-ai889)）**：
