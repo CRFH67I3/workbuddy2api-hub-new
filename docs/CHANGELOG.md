@@ -1,3 +1,13 @@
+## v2.4.2
+
+- **流式尾部 usage 帧兼容严格客户端（[PR #69](https://github.com/niyouqianma/workbuddy2api-hub/pull/69)，感谢 [@baimocn](https://github.com/baimocn)）**：
+  - [`wb_proxy.py`](../wb_proxy.py) 的 `chat_usage_chunk()` 与 [`wb_codearts.py`](../wb_codearts.py) 的 `CodeArtsChatStream.__iter__()` 将流式结束前的 usage 帧由 `choices: []` 改为空 delta `choices: [{"index": 0, "delta": {}, "finish_reason": null}]`，并在流转期间丢弃上游空 `choices` 纯 usage 壳帧（保留非空错误帧），兼容 Google Antigravity 等要求每帧包含 `choices` 的严格客户端（[`tests/_test_chat_stream_usage_frame.py`](../tests/_test_chat_stream_usage_frame.py)、[`tests/_test_usage_chunk_choices.py`](../tests/_test_usage_chunk_choices.py)）。
+- **支持单账号保留积分覆盖 `reserveCreditsOverride`（[#68](https://github.com/niyouqianma/workbuddy2api-hub/issues/68)，感谢 [@Yuyang-0423](https://github.com/Yuyang-0423)）**：
+  - [`wb_accounts.py`](../wb_accounts.py) 为账号新增可选字段 `reserveCreditsOverride`（`null`/留空 = 继承全局/分版本 `limits.reserve_credits`；`0` = 不保留、允许耗尽至 0；正整数 = 自定义留底值），`AccountPool.apply_reserve_credits()` 优先采用单账号覆盖，`to_dict()`、`public()`、`normalise_import_row()` 及重登保值逻辑均完整保留该字段；新增 `AccountPool.set_reserve_credits_override()` 落盘并立即重算生效。
+  - [`wb_proxy.py`](../wb_proxy.py) 的 `/accounts/set` 支持 `reserveCreditsOverride` 参数校验与修改，并同步更新 `nothing to update` 400 提示。
+  - [`dashboard.html`](../dashboard.html) 账号表格在「权重」旁新增「保留积分」输入列（桌面 `colgroup` / 宽屏比例、移动端卡片布局、分组行与续行 `colspan="12"`、表头排序 `SORT_COL_KINDS.accounts` 与三语词典同步更新），新增 [`tests/_test_account_reserve_override.py`](../tests/_test_account_reserve_override.py) 与 [`tests/_test_account_reserve_override_ui.js`](../tests/_test_account_reserve_override_ui.js)。
+- **全量测试**：**352 个套件：266 个 Python + 86 个 JS，352 passed, 0 failed, 0 skipped**。
+
 ## v2.4.1
 
 - **国际版桌面端出站身份升级至 `5.11.7 / 2.176.0` 并携带 `X-Client-*` 三头**：

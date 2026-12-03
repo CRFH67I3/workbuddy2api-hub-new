@@ -13491,7 +13491,7 @@ def runtime_settings_view():
         "usage_dir": USAGE_DIR,
         "settings_file": wb_settings.settings_path(ACCOUNTS_DIR),
         "settings_parse_error": wb_settings.settings_load_error(ACCOUNTS_DIR),
-"version": "2.4.1",
+"version": "2.4.2",
     }
 def current_account():
     """Account used for display purposes (health / usage summaries)."""
@@ -24068,7 +24068,7 @@ class Handler(BaseHTTPRequestHandler):
             super().finish()
         except (ConnectionResetError, BrokenPipeError, ConnectionAbortedError):
             pass
-    server_version = "wb-proxy/2.4.1"
+    server_version = "wb-proxy/2.4.2"
     def log_message(self, fmt, *args):
         # 静默过滤前端看板高频定时心跳的正常 200 GET 请求（/logs、/usage、/accounts 轮询等）
         # 避免自增死循环刷屏与日志污染。遇 4xx/5xx 异常或所有非 GET 业务操作依然如实记录。
@@ -31210,6 +31210,30 @@ class Handler(BaseHTTPRequestHandler):
             if updated is None:
                 return self._error(404, "no such account")
             log("account %s weight set to %d" % (uid[:8], weight))
+        if "reserveCreditsOverride" in payload:
+            raw_ro = payload.get("reserveCreditsOverride")
+            if raw_ro is None or (isinstance(raw_ro, str) and not raw_ro.strip()):
+                override_val = None
+            elif isinstance(raw_ro, bool):
+                return self._error(
+                    400, "reserveCreditsOverride must be a non-negative integer or null"
+                )
+            else:
+                try:
+                    if isinstance(raw_ro, float) and not raw_ro.is_integer():
+                        raise ValueError("not an integer")
+                    override_val = int(raw_ro.strip()) if isinstance(raw_ro, str) else int(raw_ro)
+                except (TypeError, ValueError):
+                    return self._error(
+                        400, "reserveCreditsOverride must be a non-negative integer or null"
+                    )
+                if override_val < 0:
+                    return self._error(400, "reserveCreditsOverride must be >= 0")
+            updated = POOL.set_reserve_credits_override(uid, override_val)
+            if updated is None:
+                return self._error(404, "no such account")
+            log("account %s reserveCreditsOverride set to %s"
+                % (uid[:8], "inherit" if override_val is None else str(override_val)))
         if "note" in payload:
             updated = POOL.set_note(uid, payload.get("note"))
             if updated is None:
@@ -31246,8 +31270,8 @@ class Handler(BaseHTTPRequestHandler):
             return self._error(
                 400,
                 "nothing to update: pass 'enabled', 'tasksEnabled', 'proxy', "
-                "'proxySlot', 'weight', 'note', 'group', 'disabledModels' "
-                "or 'poolScope'"
+                "'proxySlot', 'weight', 'reserveCreditsOverride', 'note', "
+                "'group', 'disabledModels' or 'poolScope'"
             )
         return self._json_panel(200, {"account": updated})
 
