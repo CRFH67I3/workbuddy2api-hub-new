@@ -9811,6 +9811,15 @@ html:not([data-ui="next"]) .settings-cat-bar{
       <button class="sec" onclick="loadCodeartsOverview(true)">刷新</button>
     </div>
     <div id="codeartsAccounts"></div>
+    <div class="modal-mask" id="codeartsCreditsModal" onclick="if(event.target===this) closeCodeartsCredits()">
+      <div class="modal" role="dialog" aria-modal="true" style="width:min(760px,96vw);max-height:92vh;display:flex;flex-direction:column">
+        <div class="modal-hd">
+          <h2 style="margin:0"><span id="codeartsCreditsTitle">CodeArts 积分明细</span> <span id="codeartsCreditsWho" class="mono" style="font-size:12px;color:var(--dim)"></span></h2>
+          <button class="modal-x" onclick="closeCodeartsCredits()" aria-label="关闭">×</button>
+        </div>
+        <div class="modal-bd" id="codeartsCreditsBody" style="overflow-y:auto;flex:1"></div>
+      </div>
+    </div>
   </section>
   <section id="workbuddyAccountsSection">
     <h2 title="多个账号按会话粘性 + 轮询使用；某个账号被上游拒绝时自动切到下一个">
@@ -13302,6 +13311,7 @@ function renderCodeartsAccounts(r){
     actions.push('<button class="sec mini" onclick="codeartsRelogin(\'' + uidSafe + '\')">重新登录</button>');
     actions.push('<button class="sec mini" onclick="codeartsAccountAction(\'clear-cooldown\',\'' + uidSafe + '\')">清冷却</button>');
     actions.push('<button class="sec mini" onclick="codeartsAccountAction(\'test\',\'' + uidSafe + '\')">测试</button>');
+    actions.push('<button class="sec mini" onclick="codeartsCreditsDetail(\'' + uidSafe + '\')">明细积分</button>');
     actions.push('<button class="sec mini" onclick="codeartsAccountAction(\'tasks\',\'' + uidSafe + '\',' + (!a.tasks_enabled) + ')">' + (a.tasks_enabled ? '停任务' : '开任务') + '</button>');
     actions.push('<button class="sec mini" onclick="codeartsEditNote(\'' + uidSafe + '\')">备注</button>');
     actions.push('<button class="sec mini" onclick="codeartsAccountAction(\'checkin\',\'' + uidSafe + '\')">签到</button>');
@@ -13316,6 +13326,96 @@ function renderCodeartsAccounts(r){
   });
   html += '</tbody></table></div>';
   box.innerHTML = html;
+}
+
+function codeartsCreditsDetail(uid){
+  const m = document.getElementById("codeartsCreditsModal");
+  const body = document.getElementById("codeartsCreditsBody");
+  const who = document.getElementById("codeartsCreditsWho");
+  if(!m || !body) return;
+  const title = document.getElementById("codeartsCreditsTitle");
+  if(title) title.textContent = "CodeArts 积分明细";
+  if(who){ who.textContent = ""; who.title = uid || ""; }
+  body.innerHTML = '<div class="empty">正在读取积分明细…</div>';
+  m.classList.add("show");
+  postJSON("/codearts/accounts/credits", {uid: uid}).then(function(r){
+    const t = document.getElementById("codeartsCreditsTitle");
+    if(t){
+      const label = (r && (r.nickname || (r.uid || "").slice(0, 8))) || uid || "";
+      t.textContent = (label ? label + " · " : "") + "CodeArts 积分明细";
+    }
+    renderCodeartsCredits(r || {});
+  }).catch(function(e){
+    body.innerHTML = '<div class="empty">读取失败：'
+      + esc((e && e.message) || "未知错误") + '</div>';
+  });
+}
+
+function closeCodeartsCredits(){
+  const m = document.getElementById("codeartsCreditsModal");
+  if(m) m.classList.remove("show");
+}
+
+function codeartsCreditRow(label, row){
+  if(!row) return "";
+  return '<tr><td>' + esc(label) + '</td>'
+    + '<td class="mono" style="text-align:right">' + fmtCredits(row.amount) + '</td>'
+    + '<td class="mono" style="text-align:right">' + fmtCredits(row.used) + '</td>'
+    + '<td class="mono" style="text-align:right">' + fmtCredits(row.remain) + '</td>'
+    + '<td class="mono" style="text-align:right">' + fmtCredits(row.expiring) + '</td></tr>';
+}
+
+function renderCodeartsCredits(r){
+  const body = document.getElementById("codeartsCreditsBody");
+  if(!body) return;
+  const pkg = r.package || {};
+  const credits = r.credits || {};
+  const campaigns = r.campaigns || [];
+  const valid = (pkg.start_date || pkg.end_date)
+    ? (esc(pkg.start_date || "?") + " ~ " + esc(pkg.end_date || "?")) : "—";
+  let html = r.note
+    ? '<div class="legend" style="margin:0 0 12px;display:block">' + esc(r.note) + '</div>'
+    : '';
+  html += '<table class="data-cards" style="margin-bottom:14px"><tbody>'
+    + '<tr><td style="width:110px;color:var(--dim)">套餐</td><td>'
+    + esc(pkg.name || "—")
+    + (pkg.status ? ' <span class="badge mini">' + esc(pkg.status) + '</span>' : '')
+    + '</td></tr>'
+    + '<tr><td style="color:var(--dim)">有效期</td><td class="mono">' + valid + '</td></tr>'
+    + '<tr><td style="color:var(--dim)">规格</td><td class="mono" style="font-size:11px">'
+    + esc(pkg.spec_code || "—") + '</td></tr>'
+    + '<tr><td style="color:var(--dim)">账号</td><td>' + esc(r.nickname || "")
+    + ' <span class="mono" style="color:var(--dim);font-size:11px">'
+    + esc(String(r.uid || "").slice(0, 8)) + '</span></td></tr>'
+    + '</tbody></table>';
+  html += '<h4 style="margin:0 0 6px">积分构成</h4>'
+    + '<table class="data-cards" style="margin-bottom:14px"><thead><tr>'
+    + '<th>类别</th><th style="text-align:right">总量</th><th style="text-align:right">已用</th>'
+    + '<th style="text-align:right">剩余</th><th style="text-align:right">即将过期</th>'
+    + '</tr></thead><tbody>'
+    + codeartsCreditRow("合计", credits.total)
+    + codeartsCreditRow("基础套餐", credits.basic)
+    + codeartsCreditRow("按需", credits.on_demand)
+    + codeartsCreditRow("赠送 / 活动", credits.bonus)
+    + '</tbody></table>';
+  if(campaigns.length){
+    html += '<h4 style="margin:0 0 6px">活动积分到期</h4>'
+      + '<table class="data-cards"><thead><tr><th>活动</th>'
+      + '<th style="text-align:right">积分</th><th>状态</th><th>到期时间</th>'
+      + '</tr></thead><tbody>';
+    campaigns.forEach(function(c){
+      html += '<tr><td>' + esc(c.title || ("#" + c.id))
+        + (c.note ? '<div style="font-size:11px;color:var(--dim)">' + esc(c.note) + '</div>' : '')
+        + '</td><td class="mono" style="text-align:right">' + fmtCredits(c.amount) + '</td>'
+        + '<td>' + esc(c.status || (c.claimable ? "可领取" : "—")) + '</td>'
+        + '<td class="mono">' + esc(c.expires_at || "—") + '</td></tr>';
+    });
+    html += '</tbody></table>';
+  } else {
+    html += '<div class="legend" style="margin:0">没有可用的活动积分到期信息'
+      + (r.campaign_error ? '：' + esc(r.campaign_error) : '') + '。</div>';
+  }
+  body.innerHTML = html;
 }
 
 async function codeartsAccountAction(action, uid, extra){
