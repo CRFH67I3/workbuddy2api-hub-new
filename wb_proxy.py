@@ -32488,7 +32488,10 @@ class Handler(BaseHTTPRequestHandler):
         body = wb_codearts.build_chat_body(payload, session_key)
         stream, account, model = wb_codearts.open_chat(
             cfg, body, session_key, allowed_accounts=self._key_allowed_accounts())
-        return stream, account, model
+        # 上游实际采用的思考强度（build_chat_body 已按模型校验/归一化），
+        # 供 usage 记录与面板「推理强度」列展示；客户端没给就是空串。
+        effort = str(body.get("reasoning_effort") or "").strip().lower()
+        return stream, account, model, effort
 
     def _codearts_error(self, model, exc, t_start, realm):
         """把 CodeArts 异常落一条用量行，再回一个可读的 OpenAI 错误。"""
@@ -32524,7 +32527,7 @@ class Handler(BaseHTTPRequestHandler):
         t_start = time.time()
         fp = prompt_fingerprint(payload.get("messages"))
         try:
-            upstream, account, billed_model = self._open_codearts_chat(
+            upstream, account, billed_model, effort = self._open_codearts_chat(
                 payload, session_key)
         except wb_codearts.CodeArtsError as exc:
             return self._codearts_error(model, exc, t_start, realm)
@@ -32535,16 +32538,16 @@ class Handler(BaseHTTPRequestHandler):
         with upstream:
             if want_stream:
                 return self._chat_stream_response(
-                    upstream, model, fp, account, t_start, realm=realm)
+                    upstream, model, fp, account, t_start, effort=effort, realm=realm)
             return self._chat_nonstream_response(
-                upstream, model, fp, account, t_start, realm=realm)
+                upstream, model, fp, account, t_start, effort=effort, realm=realm)
 
     def _handle_codearts_responses(self, chat_req, session_key, model, want_stream,
                                    compaction, custom_names, request_meta, ns_map,
                                    fp, t_start):
         """`/v1/responses` 的 CodeArts 分支。"""
         try:
-            upstream, account, effort = self._open_codearts_chat(
+            upstream, account, billed_model, effort = self._open_codearts_chat(
                 chat_req, session_key)
         except wb_codearts.CodeArtsError as exc:
             return self._codearts_error(model, exc, t_start, "codearts")
@@ -32586,7 +32589,7 @@ class Handler(BaseHTTPRequestHandler):
                                   fp, t_start):
         """Anthropic Messages 的 CodeArts 分支。"""
         try:
-            upstream, account, effort = self._open_codearts_chat(
+            upstream, account, billed_model, effort = self._open_codearts_chat(
                 chat_req, session_key)
         except wb_codearts.CodeArtsError as exc:
             return self._codearts_anthropic_error(model, exc, t_start, "codearts")
