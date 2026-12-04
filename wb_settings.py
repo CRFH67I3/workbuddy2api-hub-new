@@ -72,6 +72,7 @@ PRICING_VARIANT_INHERIT_KEY = "pricing_variant_inherit"
 # reads as on: an install that predates the setting behaves exactly as it did,
 # and only an explicit false turns the feature off.
 PRICING_ENABLED_KEY = "pricing_enabled"
+CODEARTS_PRICING_ESTIMATE_KEY = "codearts_pricing_estimate"
 # Whether the panel's account section is collapsed. Missing, or anything that is
 # not the boolean true, reads as expanded: a fresh install and a value a hand
 # edit or an older client left behind both keep the default view, and only an
@@ -2006,6 +2007,27 @@ def set_pricing_enabled(accounts_dir, enabled):
     with _lock:
         data = load(accounts_dir)
         data[PRICING_ENABLED_KEY] = enabled
+        save(accounts_dir, data)
+    return enabled
+
+
+def codearts_pricing_estimate_enabled(accounts_dir):
+    """CodeArts 行是否按同名模型估价（默认关闭）。
+
+    CodeArts 没有 WorkBuddy 的积分/价目口径，默认仍按「不可计价」处理。
+    打开后只对能按同名找到公开价目的模型估价（`-1017` 这类批号会先剥掉），
+    查不到策略的依旧返回不可计价，绝不猜价。
+    """
+    value = load(accounts_dir).get(CODEARTS_PRICING_ESTIMATE_KEY)
+    return value is True
+
+
+def set_codearts_pricing_estimate_enabled(accounts_dir, enabled):
+    """Persist the CodeArts estimate switch. Returns the stored boolean."""
+    enabled = bool(enabled)
+    with _lock:
+        data = load(accounts_dir)
+        data[CODEARTS_PRICING_ESTIMATE_KEY] = enabled
         save(accounts_dir, data)
     return enabled
 

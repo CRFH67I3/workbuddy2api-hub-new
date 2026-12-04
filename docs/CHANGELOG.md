@@ -1,3 +1,9 @@
+## Unreleased
+
+- **CodeArts 行可按同名模型估算价格（默认关闭）**：
+  - [`wb_settings.py`](../wb_settings.py) 新增 `codearts_pricing_estimate` 开关（默认 `false`），[`wb_pricing.py`](../wb_pricing.py) 的 `codearts:unpriced` 分支在开关打开时先剥掉 CodeArts 的路线/快照后缀（`-1017` / `-9999`），再按同名模型查策略表估价；查不到策略的仍返回不可计价，绝不猜价。关闭时行为与从前逐字节一致。
+  - 新增 [`tests/_test_codearts_pricing_estimate.py`](../tests/_test_codearts_pricing_estimate.py)（默认关闭 / 打开后估价 / 未知模型不臆造 / WB 行不受影响）。
+
 ## v2.4.2
 
 - **流式尾部 usage 帧兼容严格客户端（[PR #69](https://github.com/niyouqianma/workbuddy2api-hub/pull/69)，感谢 [@baimocn](https://github.com/baimocn)）**：
