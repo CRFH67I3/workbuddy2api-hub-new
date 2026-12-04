@@ -72,6 +72,8 @@ PRICING_VARIANT_INHERIT_KEY = "pricing_variant_inherit"
 # reads as on: an install that predates the setting behaves exactly as it did,
 # and only an explicit false turns the feature off.
 PRICING_ENABLED_KEY = "pricing_enabled"
+REALM_FALLBACK_CHAIN_KEY = "realm_fallback_chain"
+REALM_FALLBACK_KEY_REALM = "realm_fallback_key_realm"
 # Whether the panel's account section is collapsed. Missing, or anything that is
 # not the boolean true, reads as expanded: a fresh install and a value a hand
 # edit or an older client left behind both keep the default view, and only an
@@ -2008,6 +2010,38 @@ def set_pricing_enabled(accounts_dir, enabled):
         data[PRICING_ENABLED_KEY] = enabled
         save(accounts_dir, data)
     return enabled
+
+
+def realm_fallback_key_is_preference(accounts_dir):
+    """Key 绑定的出口在回退时算「偏好」还是「硬指定」（默认 pin = 硬指定）。"""
+    value = load(accounts_dir).get(REALM_FALLBACK_KEY_REALM)
+    return str(value or "").strip().lower() in ("preference", "prefer", "1", "true")
+
+
+def realm_fallback_chain(accounts_dir):
+    """出口回退链，如 ``"cn>codearts,codearts>cn"``；空串 = 关闭（默认）。"""
+    raw = load(accounts_dir).get(REALM_FALLBACK_CHAIN_KEY)
+    return raw if isinstance(raw, str) else ""
+
+
+def set_realm_fallback_chain(accounts_dir, raw):
+    """保存出口回退链（格式见 wb_realm_fallback.parse_chain）。"""
+    import wb_realm_fallback
+    if raw is None:
+        raw = ""
+    if not isinstance(raw, str):
+        raise ValueError("realm_fallback_chain must be a string")
+    text = raw.strip()
+    if len(text) > wb_realm_fallback.MAX_CHAIN_LEN:
+        raise ValueError("realm_fallback_chain is too long")
+    if text and not wb_realm_fallback.parse_chain(text):
+        raise ValueError("realm_fallback_chain has no valid realm>realm entry")
+    with _lock:
+        data = load(accounts_dir)
+        data[REALM_FALLBACK_CHAIN_KEY] = text
+        save(accounts_dir, data)
+    wb_realm_fallback.reset_cache()
+    return text
 
 
 def ui_language(accounts_dir):

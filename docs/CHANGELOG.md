@@ -1,3 +1,10 @@
+## Unreleased
+
+- **出口间限流回退（默认关闭）**：
+  - 新增 [`wb_realm_fallback.py`](../wb_realm_fallback.py) 与 `realm_fallback_chain` 设置（如 `cn>codearts,codearts>cn`，默认空串 = 关闭）；另新增 `realm_fallback_key_realm`（默认 `pin`，设为 `preference` 时 Key 绑定出口不再阻止回退）。当前出口整池限流/无可用账号时按链尝试下一个出口；模型 id 优先按 `unified_models` 解析到目标出口，其次在同名可服务时沿用。
+  - [`wb_proxy.py`](../wb_proxy.py) 的 3 个 WorkBuddy 与 3 个 CodeArts 开流分支接入；默认关闭时逐字节走原路径。
+  - 新增 [`tests/_test_realm_fallback.py`](../tests/_test_realm_fallback.py)。
+
 ## v2.4.2
 
 - **流式尾部 usage 帧兼容严格客户端（[PR #69](https://github.com/niyouqianma/workbuddy2api-hub/pull/69)，感谢 [@baimocn](https://github.com/baimocn)）**：

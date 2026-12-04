@@ -79,6 +79,7 @@ import wb_atrest
 import wb_catalog
 import wb_client_aliases
 import wb_codearts
+import wb_realm_fallback  # ==== local patch: cross-fallback v2 ====
 import wb_egress
 import wb_ipintel
 import wb_logstore
@@ -25207,7 +25208,7 @@ class Handler(BaseHTTPRequestHandler):
                     body.pop("tools", None)
             upstream, account, effort = open_upstream_with_fallback(
                 body, session_key=session_key, target_realm=req_realm,
-                allow_realm_fallback=not explicit_realm,
+                allow_realm_fallback=wb_realm_fallback.allow_fallback(not explicit_realm),
                 **key_open_kwargs(getattr(self, "key_entry", None)))
             with upstream:
                 chat_obj = aggregate_stream(upstream, model, None)
@@ -31553,9 +31554,9 @@ class Handler(BaseHTTPRequestHandler):
                 return self._handle_codearts_responses(
                     chat_req, session_key, model, want_stream, compaction,
                     custom_names, request_meta, ns_map, fp, t_start)
-            upstream, account, effort = open_upstream_with_fallback(
+            upstream, account, effort, served_realm = wb_realm_fallback.open_cross_upstream(
                 chat_req, session_key=session_key, target_realm=req_realm,
-                allow_realm_fallback=not explicit_realm,
+                allow_realm_fallback=wb_realm_fallback.allow_fallback(not explicit_realm),
                 **key_open_kwargs(getattr(self, "key_entry", None)))
         except PinnedAccountError as exc:
             record_error(model, exc.status, exc.message[:200],
@@ -31607,15 +31608,15 @@ class Handler(BaseHTTPRequestHandler):
             if compaction:
                 return self._responses_compaction_response(
                     upstream, model, fp, account, t_start, want_stream,
-                    session_key=session_key, realm=req_realm)
+                    session_key=session_key, realm=served_realm)
             if want_stream:
                 return self._responses_stream_response(
                     upstream, model, custom_names, request_meta, fp, account, t_start, ns_map,
-                    base_body=chat_req, session_key=session_key, realm=req_realm,
+                    base_body=chat_req, session_key=session_key, realm=served_realm,
                     effort=effort)
             return self._responses_nonstream_response(
                 upstream, model, custom_names, request_meta, fp, account, t_start, ns_map,
-                base_body=chat_req, session_key=session_key, realm=req_realm,
+                base_body=chat_req, session_key=session_key, realm=served_realm,
                 effort=effort)
 
     def _responses_compaction_response(self, upstream, model, fp, account, t_start,
@@ -31947,9 +31948,9 @@ class Handler(BaseHTTPRequestHandler):
                 return self._messages_web_loop(
                     chat_req, session_key, req_realm, explicit_realm, model,
                     want_stream, fp, t_start, web_meta)
-            upstream, account, effort = open_upstream_with_fallback(
+            upstream, account, effort, served_realm = wb_realm_fallback.open_cross_upstream(
                 chat_req, session_key=session_key, target_realm=req_realm,
-                allow_realm_fallback=not explicit_realm,
+                allow_realm_fallback=wb_realm_fallback.allow_fallback(not explicit_realm),
                 **key_open_kwargs(getattr(self, "key_entry", None)))
         except PinnedAccountError as exc:
             record_error(model, exc.status, exc.message[:200],
@@ -32016,11 +32017,11 @@ class Handler(BaseHTTPRequestHandler):
                 return self._messages_stream_response(
                     upstream, model, fp, account, t_start,
                     base_body=chat_req, session_key=session_key,
-                    realm=req_realm, effort=effort, web_meta=web_meta)
+                    realm=served_realm, effort=effort, web_meta=web_meta)
             return self._messages_nonstream_response(
                 upstream, model, fp, account, t_start,
                 base_body=chat_req, session_key=session_key,
-                realm=req_realm, effort=effort, web_meta=web_meta)
+                realm=served_realm, effort=effort, web_meta=web_meta)
 
     def _messages_nonstream_response(self, upstream, model, fp, account, t_start,
                                      base_body=None, session_key=None, realm=None,
@@ -32611,9 +32612,9 @@ class Handler(BaseHTTPRequestHandler):
             key_blocked = self._key_model_error(payload.get("model"))
             if key_blocked:
                 return self._error(400, key_blocked, "invalid_request_error")
-            upstream, account, effort = open_upstream_with_fallback(
+            upstream, account, effort, served_realm = wb_realm_fallback.open_cross_upstream(
                 payload, session_key=session_key, target_realm=req_realm,
-                allow_realm_fallback=not explicit_realm,
+                allow_realm_fallback=wb_realm_fallback.allow_fallback(not explicit_realm),
                 prebuilt_body=forwarded, defer_egress_success=True,
                 **key_open_kwargs(getattr(self, "key_entry", None)))
         except PinnedAccountError as exc:
@@ -32668,16 +32669,20 @@ class Handler(BaseHTTPRequestHandler):
             def reopen_stream():
                 # Same account, same egress: only the TCP connection is new.
                 return open_upstream(
-                    payload, session_key=session_key, target_realm=req_realm,
+                    payload, session_key=session_key, target_realm=served_realm,
                     prebuilt_body=forwarded, pin_account=account,
                     defer_egress_success=True,
                     **key_open_kwargs(getattr(self, "key_entry", None)))
             if want_stream:
                 return self._chat_stream_response(
                     upstream, model, fp, account, t_start, effort=effort,
-                    reopen=reopen_stream)
+                    # 回退到 CodeArts 之后没有「同号重连」这回事：realm 变了，
+                    # 不能拿 CodeArts 的流去跟 WorkBuddy 的账号配对。
+                    reopen=None if served_realm == "codearts" else reopen_stream,
+                    realm=served_realm)
             return self._chat_nonstream_response(
-                upstream, model, fp, account, t_start, effort=effort)
+                upstream, model, fp, account, t_start, effort=effort,
+                realm=served_realm)
 
     def _open_codearts_chat(self, payload, session_key):
         """选号并打开 CodeArts 的 SSE 上游；返回 (stream, account, model, effort)。"""
@@ -32728,44 +32733,63 @@ class Handler(BaseHTTPRequestHandler):
         t_start = time.time()
         fp = prompt_fingerprint(payload.get("messages"))
         try:
-            upstream, account, billed_model, effort = self._open_codearts_chat(
-                payload, session_key)
+            upstream, account, effort, served_realm = (
+                wb_realm_fallback.open_cross_upstream(
+                    payload, session_key=session_key, target_realm="codearts",
+                    allow_realm_fallback=wb_realm_fallback.allow_fallback_for(self),
+                    allowed_accounts=self._key_allowed_accounts(),
+                    primary_opener=lambda: self._open_codearts_chat(payload, session_key)))
         except wb_codearts.CodeArtsError as exc:
             return self._codearts_error(model, exc, t_start, realm)
-        log("codearts chat: model=%s stream=%s msgs=%d key=%s"
-            % (billed_model or model, want_stream,
-               len(payload.get("messages") or []),
-               key_label(self._key_id()) or "-"))
+        except RateLimited as exc:
+            return self._rate_limited(exc)
+        except Exception as exc:
+            return upstream_failure_response(self, model, exc, t_start,
+                                             self._key_id())
+        log("codearts chat: model=%s stream=%s msgs=%d realm=%s key=%s"
+            % (model, want_stream, len(payload.get("messages") or []),
+               served_realm, key_label(self._key_id()) or "-"))
         with upstream:
             if want_stream:
                 return self._chat_stream_response(
-                    upstream, model, fp, account, t_start, effort=effort, realm=realm)
+                    upstream, model, fp, account, t_start, effort=effort,
+                    realm=served_realm)
             return self._chat_nonstream_response(
-                upstream, model, fp, account, t_start, effort=effort, realm=realm)
+                upstream, model, fp, account, t_start, effort=effort,
+                realm=served_realm)
 
     def _handle_codearts_responses(self, chat_req, session_key, model, want_stream,
                                    compaction, custom_names, request_meta, ns_map,
                                    fp, t_start):
         """`/v1/responses` 的 CodeArts 分支。"""
         try:
-            upstream, account, billed_model, effort = self._open_codearts_chat(
-                chat_req, session_key)
+            upstream, account, effort, served_realm = (
+                wb_realm_fallback.open_cross_upstream(
+                    chat_req, session_key=session_key, target_realm="codearts",
+                    allow_realm_fallback=wb_realm_fallback.allow_fallback_for(self),
+                    allowed_accounts=self._key_allowed_accounts(),
+                    primary_opener=lambda: self._open_codearts_chat(chat_req, session_key)))
         except wb_codearts.CodeArtsError as exc:
             return self._codearts_error(model, exc, t_start, "codearts")
+        except RateLimited as exc:
+            return self._rate_limited(exc)
+        except Exception as exc:
+            return upstream_failure_response(self, model, exc, t_start,
+                                             self._key_id())
         with upstream:
             if compaction:
                 return self._responses_compaction_response(
                     upstream, model, fp, account, t_start, want_stream,
-                    session_key=session_key, realm="codearts")
+                    session_key=session_key, realm=served_realm)
             if want_stream:
                 return self._responses_stream_response(
                     upstream, model, custom_names, request_meta, fp, account,
                     t_start, ns_map, base_body=chat_req, session_key=session_key,
-                    realm="codearts", effort=effort)
+                    realm=served_realm, effort=effort)
             return self._responses_nonstream_response(
                 upstream, model, custom_names, request_meta, fp, account,
                 t_start, ns_map, base_body=chat_req, session_key=session_key,
-                realm="codearts", effort=effort, allow_web_tools=False)
+                realm=served_realm, effort=effort, allow_web_tools=False)
 
     def _codearts_anthropic_error(self, model, exc, t_start, realm):
         reset_at = None
@@ -32790,18 +32814,27 @@ class Handler(BaseHTTPRequestHandler):
                                   fp, t_start):
         """Anthropic Messages 的 CodeArts 分支。"""
         try:
-            upstream, account, billed_model, effort = self._open_codearts_chat(
-                chat_req, session_key)
+            upstream, account, effort, served_realm = (
+                wb_realm_fallback.open_cross_upstream(
+                    chat_req, session_key=session_key, target_realm="codearts",
+                    allow_realm_fallback=wb_realm_fallback.allow_fallback_for(self),
+                    allowed_accounts=self._key_allowed_accounts(),
+                    primary_opener=lambda: self._open_codearts_chat(chat_req, session_key)))
         except wb_codearts.CodeArtsError as exc:
             return self._codearts_anthropic_error(model, exc, t_start, "codearts")
+        except RateLimited as exc:
+            return self._anthropic_rate_limited(exc)
+        except Exception as exc:
+            return self._anthropic_error(502, "upstream unreachable: %s" % exc,
+                                         "api_error")
         with upstream:
             if want_stream:
                 return self._messages_stream_response(
                     upstream, model, fp, account, t_start, base_body=chat_req,
-                    session_key=session_key, realm="codearts", effort=effort)
+                    session_key=session_key, realm=served_realm, effort=effort)
             return self._messages_nonstream_response(
                 upstream, model, fp, account, t_start, base_body=chat_req,
-                session_key=session_key, realm="codearts", effort=effort)
+                session_key=session_key, realm=served_realm, effort=effort)
 
     def _chat_stream_response(self, upstream, model, fp, account, t_start, effort=None,
                               reopen=None, headers_sent=False, retried=False,
