@@ -1,3 +1,10 @@
+## Unreleased
+
+- **可配置的统计层模型别名归并（默认关闭）**：
+  - 新增 [`wb_stats_alias.py`](../wb_stats_alias.py) 与 `wb_settings.stats_model_aliases` 设置：`{别名: 主 id}`（键按小写匹配），默认空表 = 原行为逐字节不变。
+  - [`wb_proxy.py`](../wb_proxy.py) 在四个统计折叠点（主折叠 / analytics 折叠 / 性能矩阵整段重建 / 性能矩阵增量重建）应用归并；`recent_usage()` 的原始流水行保持原 id，请求路由与日志不受影响。
+  - 新增 [`tests/_test_stats_model_aliases.py`](../tests/_test_stats_model_aliases.py)。
+
 ## v2.4.2
 
 - **流式尾部 usage 帧兼容严格客户端（[PR #69](https://github.com/niyouqianma/workbuddy2api-hub/pull/69)，感谢 [@baimocn](https://github.com/baimocn)）**：

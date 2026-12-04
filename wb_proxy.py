@@ -102,6 +102,7 @@ import wb_upstream_pool
 import wb_webtools
 import wb_identity
 import wb_model_fallback
+import wb_stats_alias
 import wb_prompt
 import wb_rescue
 import wb_modelsdev
@@ -2494,7 +2495,7 @@ def _perf_stats_uncached(sample=5000, realm=None, since=None, until=None):
         # Every row reaches the model bucket, whatever its outcome, so a model
         # that only ever saw cancellations still shows up with a zero success
         # count instead of silently vanishing from the per-model table.
-        m_id = r.get("model") or "unknown"
+        m_id = wb_stats_alias.canonical(r.get("model")) or "unknown"
         r_realm = row_realm(r)
         mb = m_buckets.setdefault(m_id, {"total": 0, "ok": 0, "err": 0, "aborted": 0,
                                         "ttfts": [], "gens": [], "walls": [],
@@ -2845,7 +2846,7 @@ def _perf_line_entry(state, line):
         return (at,)
     if until and at_value > until:
         return (at,)
-    return (at, r.get("model") or "unknown", row_realm(r),
+    return (at, wb_stats_alias.canonical(r.get("model")) or "unknown", row_realm(r),
             r.get("account") or "(unattributed)", row_outcome(r),
             r.get("elapsed_ms"), r.get("ttft_ms"), r.get("gen_ms"),
             r.get("tokens_per_sec"), r.get("cache_hit_pct"))
@@ -5741,7 +5742,7 @@ def _fold_usage_snapshot(row, snap, r, since, until, pricing_on=None, also=None,
         # 不碰价，所以不记）。记的是这次折叠真正读到的价，价表无关的变动
         # 因此不再判废这条状态（见「用到的价」状态指纹一节）。
         _priced_note(priced, row, cost, pricing)
-    model = row.get("model")
+    model = wb_stats_alias.canonical(row.get("model"))
     targets = (snap,) if not also else (snap,) + tuple(also)
     if outcome != "completed":
         for tgt in targets:
@@ -9116,7 +9117,7 @@ def _fold_usage_analytics(row, realm, maps, half, pricing_on=None, also=None,
     vals = _analytics_row_values(row)
     sample_tokens = _model_credit_sample_tokens(row, outcome, vals)
     acct_uid = row.get("account") or "(unattributed)"
-    m_id = row.get("model") or "(unknown)"
+    m_id = wb_stats_alias.canonical(row.get("model")) or "(unknown)"
     # A row written before this feature existed has no `key` field at all; a
     # row from a deployment that never configured a key has one, and it is
     # empty.
