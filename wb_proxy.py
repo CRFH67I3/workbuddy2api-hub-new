@@ -11407,12 +11407,12 @@ def _maintain_usage_archive(stop):
                 break
 
 
-def _board_series(lo, hi, step):
+def _board_series(lo, hi, step, realm=None):
     """Reuse full days, with exact row scans for the two edges."""
     parts = None
     if step in (3600, 86400):
         with _series_state_lock:
-            state = _series_state.get(None)
+            state = _series_state.get(realm)
             if state:
                 parts = _usage_day_window_parts(state, lo, hi)
             if parts:
@@ -11428,33 +11428,33 @@ def _board_series(lo, hi, step):
                 else:
                     parts = None
     if parts is None:
-        out = _usage_timeseries_uncached(None, lo, hi, step)
+        out = _usage_timeseries_uncached(realm, lo, hi, step)
         out.pop("credits", None)
         return out
     for start, end in edges:
-        edge = _usage_timeseries_scan(None, start, end, step)
+        edge = _usage_timeseries_scan(realm, start, end, step)
         entries.extend(edge["series"])
     if (len({item["at"] for item in entries}) != len(entries)
             or any((item["at"] - origin) % step for item in entries)):
-        out = _usage_timeseries_scan(None, lo, hi, step)
+        out = _usage_timeseries_scan(realm, lo, hi, step)
         out.pop("credits", None)
         return out
     return {"series": sorted(entries, key=lambda item: item["at"]),
             "since": lo, "until": hi, "bucket_seconds": step}
 
 
-def _board_heat(now):
+def _board_heat(now, realm=None):
     lo, hi = _local_midnight(now, 372), _local_midnight(now, -1)
     with _series_state_lock:
-        state = _series_state.get(None)
+        state = _series_state.get(realm)
         if state and _days_cover(state, _local_day_key(lo)):
             return {"series": [{"at": day["at"], "requests": day["requests"],
                                 "total_tokens": day["total_tokens"]}
                                for day in state["days"].values() if lo <= day["at"] < hi]}
-    return _board_series(lo, math.nextafter(hi, -math.inf), 86400)
+    return _board_series(lo, math.nextafter(hi, -math.inf), 86400, realm)
 
 
-def _board_previous(period, start, now, step):
+def _board_previous(period, start, now, step, realm=None):
     if period in ("today", "week", "month", "d3", "d30"):
         if period == "month":
             prev_start = _local_midnight(start - 1)
@@ -11464,7 +11464,7 @@ def _board_previous(period, start, now, step):
         else:
             prev_start = start - (now - start)
         prev_end = min(start, prev_start + (now - start))
-        rows = _board_series(prev_start, prev_end, step)["series"]
+        rows = _board_series(prev_start, prev_end, step, realm)["series"]
         fields = {"tok": "total_tokens", "req": "requests", "cred": "credit",
                   "prompt": "prompt_tokens", "cached": "cached_tokens"}
         result = {name: sum(row.get(field, 0) for row in rows)
@@ -11475,8 +11475,10 @@ def _board_previous(period, start, now, step):
 
 
 def _build_usage_board(key, matrix, stop, progress):
-    period, since, until = key
-    _warm_usage_board(stop, progress)
+    period, since, until, realm = key
+    # 具体出口的 board 只需要该出口的折叠：先预热全出口会白扫一遍日志。
+    if realm == "all":
+        _warm_usage_board(stop, progress)
     if stop.is_set():
         return None, None
     now = time.time()
@@ -11487,17 +11489,18 @@ def _build_usage_board(key, matrix, stop, progress):
     step = 60 if span <= 6 * 3600 else 3600 if span <= 14 * 86400 else 86400
     _usage_scan_local.board_window = True
     try:
-        analytics = _compute_usage_analytics_uncached(since=lo, until=hi)
+        analytics = _compute_usage_analytics_uncached(
+            realm=None if realm == "all" else realm, since=lo, until=hi)
     finally:
         del _usage_scan_local.board_window
     core = {
         "analytics": analytics,
-        "series": _board_series(slo, shi, step),
+        "series": _board_series(slo, shi, step, realm),
     }
     if not matrix:
         return core, None
-    return core, {"perf": perf_stats(realm="all"), "heat": _board_heat(now),
-                  "previous": _board_previous(period, slo, now, step)}
+    return core, {"perf": perf_stats(realm=realm), "heat": _board_heat(now, realm),
+                  "previous": _board_previous(period, slo, now, step, realm)}
 
 
 def _preview_usage_today(key, stop):
@@ -26160,8 +26163,11 @@ class Handler(BaseHTTPRequestHandler):
                    for value in (since, until)):
                 return self._error(400, "Invalid usage range", "invalid_request_error")
         closed = period == "custom" and until is not None and until <= time.time()
+        req_realm = (query.get("realm") or [None])[0] or self.headers.get("X-Realm") or "all"
+        if req_realm not in ("intl", "cn", "codearts", "all"):
+            req_realm = "all"
         return self._json_panel(200, USAGE_BOARD.request(
-            (period, since, until), (query.get("rev") or [None])[0],
+            (period, since, until, req_realm), (query.get("rev") or [None])[0],
             (query.get("matrix_rev") or [None])[0],
             preview_revision=(query.get("preview_rev") or [None])[0],
             closed=closed, force=query.get("refresh") == ["1"]))

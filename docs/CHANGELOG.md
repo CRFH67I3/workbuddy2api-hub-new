@@ -1,3 +1,10 @@
+## Unreleased
+
+- **用量页统计范围跟随顶栏出口（新增「全部」）**：
+  - [`wb_proxy.py`](../wb_proxy.py) 的 `/usage/board` 新增 `realm` 参数（`intl` / `cn` / `codearts` / `all`，缺省 `all`）：`_build_usage_board()` 把范围传给 analytics 折叠、时间序列、热力图、环比与性能矩阵，缓存按 `(区间, realm)` 分区；切到具体出口时不再先预热全出口折叠，少一次全量扫描，面板「正在后台计算用量」的等待明显缩短。
+  - [`dashboard.html`](../dashboard.html) 用量页的 `analyticsQuery()` / `usageBoardQuery()` / 「最近请求」/「模型积分趋势」统一走 `usageScopeRealm()`；顶栏新增「全部」选项（仅用量页可见，默认全部），离开用量页时自动收回网关默认出口。
+  - 新增 [`tests/_test_usage_realm_scope.js`](../tests/_test_usage_realm_scope.js)。
+
 ## v2.4.2
 
 - **流式尾部 usage 帧兼容严格客户端（[PR #69](https://github.com/niyouqianma/workbuddy2api-hub/pull/69)，感谢 [@baimocn](https://github.com/baimocn)）**：
