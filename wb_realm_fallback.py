@@ -127,8 +127,8 @@ def _proxy():
     return gateway_module(required=True)
 
 
-def serves(realm, model, allowed=None):
-    """只读检查目标出口是否明确支持该模型；不占用账号名额。"""
+def serves(realm, model, allowed=None, allow_unknown=False):
+    """只读检查目标出口；明确映射可越过尚未加载的 CodeArts 目录。"""
     proxy = _proxy()
     if realm == "codearts":
         codearts = proxy.wb_codearts
@@ -139,11 +139,12 @@ def serves(realm, model, allowed=None):
             pool = codearts.pool_for(config["accounts_dir"], trigger_auto=False)
             with pool._lock:
                 accounts = list(pool.accounts)
-            # 健康不等于支持该模型。目录尚未发现的账号也不能在换出口时
-            # 被当成“同名模型可用”；直接 CodeArts 请求的既有宽松策略不变。
             return any(
                 (allowed is None or account.uid in allowed)
-                and account.healthy() and account.models
+                and account.healthy()
+                # 未配置映射的同名猜测必须有目录证明；运营者明确配置的
+                # 对等模型则只需健康、未被该模型负缓存排除。
+                and (allow_unknown or account.models)
                 and account.has_model(model) and account.model_usable(model)
                 for account in accounts)
         except Exception:
@@ -213,37 +214,41 @@ def allow_fallback_for(handler):
 
 
 def model_for(model, target_realm, allowed=None, allowed_models=None):
-    """目标出口要用的模型 id；空串表示「没把握是同款」。"""
+    """解析目标模型，并标记哪些候选来自运营者显式统一映射。"""
     model = str(model or "").strip()
     if not model:
         return ""
-    candidates = []
+    candidates = {}
+
+    def add(value, explicit=False):
+        value = str(value or "").strip()
+        if value:
+            candidates[value] = candidates.get(value, False) or explicit
+
     try:
         import wb_settings
         directory = _accounts_dir()
         mapped = wb_settings.resolve_unified_model(model, target_realm, directory)
-        if mapped and mapped != model:
-            candidates.append(mapped)
-        # 协议入口可能已把统一名改成源出口 ID；从映射表反向找回统一名，
-        # 再按目标出口解析，而不是拿源 ID 去猜目标 ID。
+        if mapped:
+            add(mapped, mapped != model)
         table = wb_settings.effective_unified_models(directory)
         for name, mapping in table.items():
-            if model not in (mapping or {}).values():
+            mapping = mapping or {}
+            target = mapping.get(target_realm)
+            if not target:
                 continue
-            target = (mapping or {}).get(target_realm)
-            if target and target != model:
-                candidates.append(target)
+            source_match = (str(name).lower() == model.lower()
+                            or any(str(value).lower() == model.lower()
+                                   for value in mapping.values()))
+            if source_match:
+                add(target, True)
     except Exception:
         pass
-    candidates.append(model)
-    seen = set()
-    for candidate in candidates:
-        low = candidate.lower()
-        if low in seen:
+    add(model)
+    for candidate, explicit in candidates.items():
+        if not _model_allowed(candidate, model, allowed_models):
             continue
-        seen.add(low)
-        if (_model_allowed(candidate, model, allowed_models)
-                and serves(target_realm, candidate, allowed)):
+        if serves(target_realm, candidate, allowed, allow_unknown=explicit):
             return candidate
     return ""
 

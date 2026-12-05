@@ -10,6 +10,7 @@
 import os
 import sys
 import tempfile
+import threading
 import types
 import unittest
 
@@ -137,7 +138,7 @@ class RealmFallbackTests(unittest.TestCase):
             "deepseek-v4.1-flash": {"codearts": "deepseek-v4.1-flash-1017"}})
         wb_settings.set_unified_models_enabled(os.environ["ACCOUNTS_DIR"], True)
         orig = rf.serves
-        rf.serves = lambda realm, model, allowed=None: model == "deepseek-v4.1-flash-1017"
+        rf.serves = lambda realm, model, allowed=None, **kwargs: model == "deepseek-v4.1-flash-1017"
         try:
             self.assertEqual(rf.model_for("deepseek-v4.1-flash", "codearts"),
                              "deepseek-v4.1-flash-1017")
@@ -186,7 +187,7 @@ class RealmFallbackTests(unittest.TestCase):
 
         orig_open, orig_serves = wb_proxy.open_upstream, rf.serves
         wb_proxy.open_upstream = fake_open
-        rf.serves = lambda realm, model, allowed=None: True
+        rf.serves = lambda realm, model, allowed=None, **kwargs: True
         try:
             stream, account, effort, served = rf.open_cross_upstream(
                 {"model": "deepseek-v4.1-flash"}, target_realm="intl")
@@ -213,7 +214,7 @@ class RealmFallbackTests(unittest.TestCase):
             "shared": {"codearts": "ca-model"}})
         wb_settings.set_unified_models_enabled(os.environ["ACCOUNTS_DIR"], True)
         orig_serves, orig_banned = rf.serves, wb_proxy.is_model_banned
-        rf.serves = lambda realm, model, allowed=None: True
+        rf.serves = lambda realm, model, allowed=None, **kwargs: True
         wb_proxy.is_model_banned = lambda model: model == "blocked"
         try:
             self.assertEqual(rf.model_for("blocked", "cn"), "")
@@ -243,6 +244,38 @@ class RealmFallbackTests(unittest.TestCase):
             wb_proxy.open_upstream_with_fallback = orig
             rf.model_for = orig_model_for
         self.assertEqual(calls, [("cn", True), ("intl", False)])
+
+    def test_explicit_mapping_survives_cold_codearts_catalog(self):
+        account = types.SimpleNamespace(
+            uid="ca-account", models=[], healthy=lambda: True,
+            has_model=lambda model: True, model_usable=lambda model: True)
+        pool = types.SimpleNamespace(accounts=[account], _lock=threading.Lock())
+        codearts = types.SimpleNamespace(
+            load_config=lambda directory: {"accounts_dir": "codearts"},
+            configured_config=lambda config: True,
+            pool_for=lambda directory, trigger_auto=False: pool)
+        proxy = types.SimpleNamespace(wb_codearts=codearts, ACCOUNTS_DIR="accounts")
+        original_proxy = rf._proxy
+        rf._proxy = lambda: proxy
+        try:
+            self.assertFalse(rf.serves("codearts", "kimi-k3"))
+            self.assertTrue(rf.serves("codearts", "kimi-k3", allow_unknown=True))
+        finally:
+            rf._proxy = original_proxy
+
+        wb_settings.set_unified_models(os.environ["ACCOUNTS_DIR"], {
+            "kimi-k3.1-pro": {"cn": "kimi-k3.1-pro", "codearts": "kimi-k3"}})
+        wb_settings.set_unified_models_enabled(os.environ["ACCOUNTS_DIR"], True)
+        seen = []
+        original_serves = rf.serves
+        rf.serves = lambda realm, model, allowed=None, **kwargs: (
+            seen.append((model, kwargs.get("allow_unknown"))) or True)
+        try:
+            self.assertEqual(rf.model_for("kimi-k3.1-pro", "codearts",
+                                          allowed_models=["kimi-k3.1-pro"]), "kimi-k3")
+            self.assertIn(("kimi-k3", True), seen)
+        finally:
+            rf.serves = original_serves
 
     def test_settings_validation(self):
         self.assertEqual(wb_settings.realm_fallback_chain(os.environ["ACCOUNTS_DIR"]), "")
