@@ -323,7 +323,7 @@ def _digest(password, salt_hex, rounds=PBKDF2_ROUNDS):
         ) from exc
 
 
-# settings.json 的解析结果按 (path, mtime, size) 缓存：请求热路径上它被读约 10
+# settings.json 的解析结果按 (path, mtime_ns, size, inode) 缓存：请求热路径上它被读约 10
 # 次（prompt_config×2 / api_keys×2 / limits_data×3 / auto_switch_product /
 # upstream_config×2），单次 156~273µs，合计 1.6~2.7ms/请求。所有写入都走 save()
 # 的 os.replace 原子替换，mtime/size 必变，所以面板改动仍然即时生效；save() 里
@@ -343,7 +343,7 @@ _load_errors = {}
 def _stat_key(path):
     try:
         info = os.stat(path)
-        return (path, info.st_mtime, info.st_size)
+        return (path, info.st_mtime_ns, info.st_size, info.st_ino)
     except OSError:
         return (path, None, None)
 
@@ -397,7 +397,7 @@ def _record_corrupt_load(path, key, err_msg):
 def load(accounts_dir):
     """Return the persisted settings, or an empty dict on a fresh install.
 
-    Cached on (path, mtime, size); the returned dict is a fresh top-level copy
+    Cached on the file's stat key; the returned dict is a fresh top-level copy
     so callers keep the previous "mutate freely" semantics.
     """
     path = settings_path(accounts_dir)
@@ -1992,7 +1992,7 @@ def set_pricing_variant_inherit(accounts_dir, enabled):
     return enabled
 
 
-def pricing_enabled(accounts_dir):
+def pricing_enabled(accounts_dir, *, settings=None):
     """Master switch for the OpenRouter price estimation, on unless turned off.
 
     Off disables the feature end to end: no price fetch, no policy table, no
@@ -2000,7 +2000,8 @@ def pricing_enabled(accounts_dir):
     reads back as on, which is the behaviour every install ships with - the
     switch only exists to let an operator turn the whole thing off.
     """
-    value = load(accounts_dir).get(PRICING_ENABLED_KEY)
+    data = load(accounts_dir) if settings is None else settings
+    value = data.get(PRICING_ENABLED_KEY)
     return True if value is None else value is True
 
 
@@ -2014,15 +2015,10 @@ def set_pricing_enabled(accounts_dir, enabled):
     return enabled
 
 
-def codearts_pricing_estimate_enabled(accounts_dir):
-    """CodeArts 行是否按同名模型估价（默认关闭）。
-
-    CodeArts 没有 WorkBuddy 的积分/价目口径，默认仍按「不可计价」处理。
-    打开后只对能按同名找到公开价目的模型估价（`-1017` 这类批号会先剥掉），
-    查不到策略的依旧返回不可计价，绝不猜价。
-    """
-    value = load(accounts_dir).get(CODEARTS_PRICING_ESTIMATE_KEY)
-    return value is True
+def codearts_pricing_estimate_enabled(accounts_dir, *, settings=None):
+    """CodeArts 行是否按同名策略估价（默认关闭；没有策略不估）。"""
+    data = load(accounts_dir) if settings is None else settings
+    return data.get(CODEARTS_PRICING_ESTIMATE_KEY) is True
 
 
 def set_codearts_pricing_estimate_enabled(accounts_dir, enabled):
@@ -2035,10 +2031,11 @@ def set_codearts_pricing_estimate_enabled(accounts_dir, enabled):
     return enabled
 
 
-def stats_model_aliases(accounts_dir):
+def stats_model_aliases(accounts_dir, *, settings=None):
     """统计层模型别名表（默认空表 = 不归并）。"""
     import wb_stats_alias
-    return wb_stats_alias.normalize_aliases(load(accounts_dir).get(STATS_MODEL_ALIASES_KEY))
+    data = load(accounts_dir) if settings is None else settings
+    return wb_stats_alias.normalize_aliases(data.get(STATS_MODEL_ALIASES_KEY))
 
 
 def set_stats_model_aliases(accounts_dir, raw):
@@ -2049,7 +2046,6 @@ def set_stats_model_aliases(accounts_dir, raw):
         data = load(accounts_dir)
         data[STATS_MODEL_ALIASES_KEY] = cleaned
         save(accounts_dir, data)
-    wb_stats_alias.reset_cache()
     return cleaned
 
 

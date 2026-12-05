@@ -275,6 +275,12 @@ python tests/run_all.py realm      # Run suites matching "realm"
 
 See **[docs/CHANGELOG.md](docs/CHANGELOG.md)** for release notes and full version history.
 
+### Unreleased
+
+- **Fix statistics aliases and CodeArts estimate caching**: each scan captures one settings snapshot; aliases and estimate changes invalidate aggregates, ETags, checkpoints, rollups, and closed board entries. CodeArts tries the exact model first and only the `-1017`/`-9999` base names.
+- **Fix realm fallback follow-ups**: account and model restrictions are preserved on every hop. Explicit chains are ordered and deduplicated; legacy `intl→cn` applies only when the source has no configured target. Anthropic tool rounds are settled per real stream, account, realm, and effort.
+- **Fix gateway detection when embedded**: Cross-realm fallback, statistics aliases, and pricing no longer mistake the host application for the gateway. Fallback chains and statistics aliases use an explicit directory first, then the initialized gateway's directory (including `--accounts-dir`), then the `ACCOUNTS_DIR` environment variable.
+
 ---
 
 ## 8. Credits & References

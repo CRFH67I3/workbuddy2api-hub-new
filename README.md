@@ -295,6 +295,12 @@ python tests/run_all.py realm      # 只跑名字里含 realm 的
 
 本版更新与完整历史版本请查阅 **[docs/CHANGELOG.md](docs/CHANGELOG.md)**。
 
+### Unreleased
+
+- **修复统计别名与 CodeArts 估价缓存**：每轮扫描只读一次设置，改别名或估价开关后聚合无需重启即可更新；CodeArts 只对 `-1017`/`-9999` 尝试基名，关闭时保持原行为。
+- **修复嵌入运行时的网关识别**：跨出口回退、统计模型别名与定价不再把宿主程序误认为网关；目录优先级为显式目录、已初始化网关实际目录、`ACCOUNTS_DIR`。
+- **修复出口回退（PR #73 跟进）**：`open_cross_upstream()` 把 API Key 的账号白名单 `allowed_accounts` 透传到每条 WorkBuddy 开流分支；目标模型重新经过全局与 Key 准入检查。当前出口配置了 `realm_fallback_chain` 目标时严格按链并去重，没有目标时才保留旧 `intl→cn` 回退。Anthropic 多轮工具调用按每轮真实流、账号、出口与档位分别记账。
+
 ---
 
 ## 八、致谢与引用声明 (Credits & References)
