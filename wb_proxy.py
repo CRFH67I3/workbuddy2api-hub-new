@@ -14168,16 +14168,26 @@ VIRTUAL_ALIAS_MODELS = {
     "balanced-model",
     "primary-model",
     "deep-model",
+    # 国内出口的「快速回答」预设：和 fast/balanced 一样是入口别名，
+    # 不是客户端可以 pin 的模型。
+    "quick-answer",
     # The domestic exit's auto-router entry: the picker shows it, but it is
     # not a model a client can pin, so it stays out of the advertised list.
     "auto",
 }
-NON_CHAT_MODELS = {"lite"} | VIRTUAL_ALIAS_MODELS
-NON_CHAT_PREFIXES = ("codewise-", "completion-")
+# "wb-lite" 是同一个 helper 的对外名字；上游对它同样回 11102。
+NON_CHAT_MODELS = {"lite", "wb-lite"} | VIRTUAL_ALIAS_MODELS
+# default-1.1 / default-1.2：老版本桌面端的内置默认预设，不是可 pin 的模型。
+NON_CHAT_PREFIXES = ("codewise-", "completion-", "default-")
 # 纯媒体生成模型：上游目录里它们不带 credits、没有对话规格，只有生成参数
 # （如 kling-video-v3 的 videoGeneration）。名字上无法用前后缀区分，只能列名。
 NON_CHAT_SUFFIXES = ("-image-alpha", "-image-alpha-edit", "-taco-completion")
 NON_CHAT_IDS = {"hy-image-3.5", "kling-video-v3"}
+# 目录里没有固定命名规律、只能靠 tags 认出来的生成型模型（如 minimax-video-h3）。
+# 它们没有对话规格，进 /v1/models 只会让客户端拿去做对话然后失败；媒体清单
+# 走 /v1/media/models（见 wb_media）。
+MEDIA_TAGS = {"text-to-image", "image-to-image", "text-to-video",
+              "image-to-video", "text-to-speech", "speech-to-text"}
 def is_chat_model(mid):
     if not mid:
         return False
@@ -14303,12 +14313,11 @@ def merge_catalog(primary, realm=None, extras=False, source=None):
         # not enough: it also carries legacy entries the picker may not show.
         for mid, _meta in primary or []:
             if mid in merged and mid not in seen:
-                item = merged[mid]
-                # 无倍率模型隐藏：未配置有效 credits（内置表无、远程 meta 也无）不进入对外目录
-                if not item.get("credits"):
-                    continue
+                # 无倍率也照列：上游模型表里没写 credits 的模型（hunyuan-chat、
+                # deepseek-v3-0324 等）同样可被客户端 pin，隐藏它们只会让清单
+                # 比上游目录少一截。倍率未知时面板显示「-」，不阻止调用。
                 seen.add(mid)
-                out.append((mid, item))
+                out.append((mid, merged[mid]))
     return out
 _catalog_lock = threading.Lock()
 
@@ -14758,9 +14767,11 @@ def parse_remote_catalog(payload):
     The picker's list rides in agents[].models as bare ids - under "data" in
     the endpoint's answer, at the top level in the desktop cache file. The
     per-model metadata (credits, limits, copy) lives in a separate models
-    array. An unusable credential answers HTTP 200 with an *empty* list, so
-    an empty catalogue is reported as None and the caller falls back instead
-    of publishing "this exit has no models".
+    array; every id in that table is part of the exit's catalogue too, so the
+    ids are the union of both (picker order first). An unusable credential
+    answers HTTP 200 with an *empty* list, so an empty catalogue is reported as
+    None and the caller falls back instead of publishing "this exit has no
+    models".
     """
     if not isinstance(payload, dict):
         return None
@@ -14793,6 +14804,17 @@ def parse_remote_catalog(payload):
                 walk(value)
 
     walk(payload)
+    # agents[].models is only the subset the desktop picker menu offers; the
+    # same document carries the exit's whole model table (credits, limits,
+    # copy). A client that pins a model by id can use every chat entry in that
+    # table, so append the ones the picker omits - in table order, after the
+    # picker's own order. Curation (curate_remote_catalog) still drops the
+    # non-chat, media and virtual-alias entries, so this only widens the list
+    # to real models.
+    for mid in meta:
+        if mid not in seen:
+            seen.add(mid)
+            ids.append(mid)
     return ids, meta
 
 
@@ -14848,6 +14870,12 @@ def curate_remote_catalog(realm, ids, meta=None):
     out = []
     for mid in ids:
         if not is_chat_model(mid):
+            continue
+        item = (meta or {}).get(mid) or {}
+        tags = item.get("tags") if isinstance(item, dict) else None
+        if isinstance(tags, list) and any(
+                str(tag).strip().lower() in MEDIA_TAGS for tag in tags):
+            # 生成型模型（图/视频/TTS）没有对话规格，只走 /v1/media/models。
             continue
         base = variant_base(mid)
         if base and base in listed:
