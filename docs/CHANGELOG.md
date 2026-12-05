@@ -7,6 +7,10 @@
   - 新增 [`wb_stats_alias.py`](../wb_stats_alias.py) 与 `wb_settings.stats_model_aliases` 设置：`{别名: 主 id}`（键按小写匹配），默认空表 = 原行为逐字节不变。
   - [`wb_proxy.py`](../wb_proxy.py) 在四个统计折叠点（主折叠 / analytics 折叠 / 性能矩阵整段重建 / 性能矩阵增量重建）应用归并；`recent_usage()` 的原始流水行保持原 id，请求路由与日志不受影响。
   - 新增 [`tests/_test_stats_model_aliases.py`](../tests/_test_stats_model_aliases.py)。
+- **出口间限流回退（默认关闭）**：
+  - 新增 [`wb_realm_fallback.py`](../wb_realm_fallback.py) 与 `realm_fallback_chain` 设置（如 `cn>codearts,codearts>cn`，默认空串 = 关闭）；另新增 `realm_fallback_key_realm`（默认 `pin`，设为 `preference` 时 Key 绑定出口不再阻止回退）。当前出口整池限流/无可用账号时按链尝试下一个出口；模型 id 优先按 `unified_models` 解析到目标出口，其次在同名可服务时沿用。
+  - [`wb_proxy.py`](../wb_proxy.py) 的 3 个 WorkBuddy 与 3 个 CodeArts 开流分支接入；默认关闭时逐字节走原路径。
+  - 新增 [`tests/_test_realm_fallback_chain.py`](../tests/_test_realm_fallback_chain.py)。
 
 ## v2.4.2
 
