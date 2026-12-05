@@ -51,6 +51,33 @@ class UsageBoardRealmTests(unittest.TestCase):
         self.assertEqual(seen["perf"], "all")
         self.assertEqual(seen["series"], "all")
 
+    def test_board_series_all_uses_none_bucket_key_and_preview_filters_realm(self):
+        seen_realms = []
+        with mock.patch.object(
+            P, "_usage_timeseries_uncached",
+            lambda r, lo, hi, step: seen_realms.append(r) or {"series": [], "credits": []}
+        ):
+            P._board_series(0, 100, 10, "all")
+        self.assertEqual(seen_realms, [None])
+
+        import threading
+        import time
+        rows = [
+            {"at": time.time(), "realm": "cn", "model": "deepseek-v4.1-flash",
+             "outcome": "completed", "prompt_tokens": 10, "completion_tokens": 5, "total_tokens": 15},
+            {"at": time.time(), "realm": "intl", "model": "claude-sonnet",
+             "outcome": "completed", "prompt_tokens": 100, "completion_tokens": 50, "total_tokens": 150},
+        ]
+
+        def fake_scan(offset, fold, bounds=None, skip_raw=None):
+            for row in rows:
+                fold(row)
+            return offset, None
+
+        with mock.patch.object(P, "_scan_usage_from", fake_scan):
+            preview_cn = P._preview_usage_today(("today", None, None, "cn"), threading.Event())
+        self.assertEqual(preview_cn["summary"]["window"]["total_tokens"], 15)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

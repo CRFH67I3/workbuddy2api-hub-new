@@ -54,9 +54,19 @@ def parse_chain(raw):
     return out
 
 
+def _accounts_dir(accounts_dir=None):
+    if accounts_dir:
+        return accounts_dir
+    env = os.environ.get("ACCOUNTS_DIR")
+    if env:
+        return env
+    proxy = sys.modules.get("wb_proxy")
+    return getattr(proxy, "ACCOUNTS_DIR", None) if proxy is not None else None
+
+
 def _settings_file(accounts_dir):
     import wb_settings
-    directory = accounts_dir or os.environ.get("ACCOUNTS_DIR")
+    directory = _accounts_dir(accounts_dir)
     if not directory:
         return None
     try:
@@ -67,7 +77,8 @@ def _settings_file(accounts_dir):
 
 def chain(accounts_dir=None):
     """当前回退链（settings.json 的 ``realm_fallback_chain``，按 mtime/size 缓存）。"""
-    path = _settings_file(accounts_dir)
+    directory = _accounts_dir(accounts_dir)
+    path = _settings_file(directory)
     if not path:
         return {}
     now = time.monotonic()
@@ -80,10 +91,10 @@ def chain(accounts_dir=None):
         if _cache["key"] == key and (now - _cache["at"]) < _CACHE_TTL:
             return _cache["value"]
     value = {}
-    if key[1] is not None:
+    if key[1] is not None and directory:
         try:
             import wb_settings
-            value = parse_chain(wb_settings.load(accounts_dir or os.environ["ACCOUNTS_DIR"])
+            value = parse_chain(wb_settings.load(directory)
                                 .get("realm_fallback_chain"))
         except Exception:
             value = {}
@@ -104,8 +115,7 @@ def enabled(accounts_dir=None):
 def key_is_preference(accounts_dir=None):
     try:
         import wb_settings
-        return wb_settings.realm_fallback_key_is_preference(
-            accounts_dir or os.environ.get("ACCOUNTS_DIR"))
+        return wb_settings.realm_fallback_key_is_preference(_accounts_dir(accounts_dir))
     except Exception:
         return False
 
@@ -175,7 +185,7 @@ def model_for(model, target_realm, allowed=None):
     try:
         import wb_settings
         mapped = wb_settings.resolve_unified_model(
-            model, target_realm, os.environ.get("ACCOUNTS_DIR"))
+            model, target_realm, _accounts_dir())
         if mapped and mapped != model:
             candidates.append(mapped)
     except Exception:

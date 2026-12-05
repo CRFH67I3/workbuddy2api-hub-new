@@ -151,6 +151,29 @@ class RealmFallbackTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             wb_settings.set_realm_fallback_chain(os.environ["ACCOUNTS_DIR"], 123)
 
+    def test_falls_back_to_proxy_accounts_dir_and_proxy_wires_explicit_flag(self):
+        wb_settings.set_realm_fallback_chain(os.environ["ACCOUNTS_DIR"], "cn>codearts")
+        rf.reset_cache()
+        old_env = os.environ.pop("ACCOUNTS_DIR", None)
+        old_attr = wb_proxy.ACCOUNTS_DIR
+        wb_proxy.ACCOUNTS_DIR = old_env
+        try:
+            self.assertTrue(rf.enabled())
+            self.assertEqual(rf.targets("cn"), ["codearts"])
+        finally:
+            wb_proxy.ACCOUNTS_DIR = old_attr
+            if old_env is not None:
+                os.environ["ACCOUNTS_DIR"] = old_env
+            rf.reset_cache()
+        proxy_path = os.path.join(
+            os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
+            "wb_proxy.py",
+        )
+        with open(proxy_path, encoding="utf-8") as fh:
+            src = fh.read()
+        self.assertNotIn("allow_fallback(not ", src)
+        self.assertIn("allow_fallback(explicit_realm)", src)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

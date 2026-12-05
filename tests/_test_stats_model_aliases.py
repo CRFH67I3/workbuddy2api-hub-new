@@ -96,6 +96,24 @@ class StatsModelAliasesTests(unittest.TestCase):
                          {"a": "B", "same": "same"})
         self.assertEqual(norm("not-a-dict"), {})
 
+    def test_falls_back_to_proxy_accounts_dir_without_env(self):
+        wb_settings.set_stats_model_aliases(os.environ["ACCOUNTS_DIR"], {
+            "deepseek-v4.1-flash-1017": "deepseek-v4.1-flash"})
+        wb_stats_alias.reset_cache()
+        old_env = os.environ.pop("ACCOUNTS_DIR", None)
+        old_attr = wb_proxy.ACCOUNTS_DIR
+        wb_proxy.ACCOUNTS_DIR = old_env
+        try:
+            self.assertEqual(
+                wb_stats_alias.canonical("deepseek-v4.1-flash-1017"),
+                "deepseek-v4.1-flash",
+            )
+        finally:
+            wb_proxy.ACCOUNTS_DIR = old_attr
+            if old_env is not None:
+                os.environ["ACCOUNTS_DIR"] = old_env
+            wb_stats_alias.reset_cache()
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

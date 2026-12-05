@@ -9,6 +9,7 @@
 小写匹配），默认空表 = 逐字节保持原行为。
 """
 import os
+import sys
 import threading
 import time
 
@@ -40,9 +41,19 @@ def normalize_aliases(raw):
     return out
 
 
+def _accounts_dir(accounts_dir=None):
+    if accounts_dir:
+        return accounts_dir
+    env = os.environ.get("ACCOUNTS_DIR")
+    if env:
+        return env
+    proxy = sys.modules.get("wb_proxy")
+    return getattr(proxy, "ACCOUNTS_DIR", None) if proxy is not None else None
+
+
 def _settings_file(accounts_dir):
     import wb_settings
-    directory = accounts_dir or os.environ.get("ACCOUNTS_DIR")
+    directory = _accounts_dir(accounts_dir)
     if not directory:
         return None
     try:
@@ -53,7 +64,8 @@ def _settings_file(accounts_dir):
 
 def aliases(accounts_dir=None):
     """当前别名表（按 settings.json 的 mtime/size 缓存，5 秒 TTL 兜底）。"""
-    path = _settings_file(accounts_dir)
+    directory = _accounts_dir(accounts_dir)
+    path = _settings_file(directory)
     if not path:
         return {}
     now = time.monotonic()
@@ -66,11 +78,11 @@ def aliases(accounts_dir=None):
         if _cache["key"] == key and (now - _cache["at"]) < _CACHE_TTL:
             return _cache["value"]
     value = {}
-    if key[1] is not None:
+    if key[1] is not None and directory:
         try:
             import wb_settings
             value = normalize_aliases(
-                wb_settings.load(accounts_dir or os.environ["ACCOUNTS_DIR"]).get("stats_model_aliases"))
+                wb_settings.load(directory).get("stats_model_aliases"))
         except Exception:
             value = {}
     with _lock:

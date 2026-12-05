@@ -79,7 +79,7 @@ import wb_atrest
 import wb_catalog
 import wb_client_aliases
 import wb_codearts
-import wb_realm_fallback  # ==== local patch: cross-fallback v2 ====
+import wb_realm_fallback
 import wb_egress
 import wb_ipintel
 import wb_logstore
@@ -11411,10 +11411,11 @@ def _maintain_usage_archive(stop):
 
 def _board_series(lo, hi, step, realm=None):
     """Reuse full days, with exact row scans for the two edges."""
+    state_realm = None if not realm or realm == "all" else realm
     parts = None
     if step in (3600, 86400):
         with _series_state_lock:
-            state = _series_state.get(realm)
+            state = _series_state.get(state_realm)
             if state:
                 parts = _usage_day_window_parts(state, lo, hi)
             if parts:
@@ -11430,15 +11431,15 @@ def _board_series(lo, hi, step, realm=None):
                 else:
                     parts = None
     if parts is None:
-        out = _usage_timeseries_uncached(realm, lo, hi, step)
+        out = _usage_timeseries_uncached(state_realm, lo, hi, step)
         out.pop("credits", None)
         return out
     for start, end in edges:
-        edge = _usage_timeseries_scan(realm, start, end, step)
+        edge = _usage_timeseries_scan(state_realm, start, end, step)
         entries.extend(edge["series"])
     if (len({item["at"] for item in entries}) != len(entries)
             or any((item["at"] - origin) % step for item in entries)):
-        out = _usage_timeseries_scan(realm, lo, hi, step)
+        out = _usage_timeseries_scan(state_realm, lo, hi, step)
         out.pop("credits", None)
         return out
     return {"series": sorted(entries, key=lambda item: item["at"]),
@@ -11446,9 +11447,10 @@ def _board_series(lo, hi, step, realm=None):
 
 
 def _board_heat(now, realm=None):
+    state_realm = None if not realm or realm == "all" else realm
     lo, hi = _local_midnight(now, 372), _local_midnight(now, -1)
     with _series_state_lock:
-        state = _series_state.get(realm)
+        state = _series_state.get(state_realm)
         if state and _days_cover(state, _local_day_key(lo)):
             return {"series": [{"at": day["at"], "requests": day["requests"],
                                 "total_tokens": day["total_tokens"]}
@@ -11508,6 +11510,7 @@ def _build_usage_board(key, matrix, stop, progress):
 def _preview_usage_today(key, stop):
     if key[0] != "today":
         return None
+    preview_realm = None if len(key) <= 3 or not key[3] or key[3] == "all" else key[3]
     now = time.time()
     lo = _local_midnight(now)
     summary = _new_analytics_stat()
@@ -11517,6 +11520,8 @@ def _preview_usage_today(key, stop):
     def fold(row):
         if stop.is_set():
             raise InterruptedError("usage preview stopped")
+        if preview_realm and not row_matches_realm(row, preview_realm):
+            return
         at = row.get("at") or 0
         outcome = row_outcome(row)
         if lo <= at <= now and outcome != "client_aborted":
@@ -25240,7 +25245,7 @@ class Handler(BaseHTTPRequestHandler):
                     body.pop("tools", None)
             upstream, account, effort = open_upstream_with_fallback(
                 body, session_key=session_key, target_realm=req_realm,
-                allow_realm_fallback=wb_realm_fallback.allow_fallback(not explicit_realm),
+                allow_realm_fallback=wb_realm_fallback.allow_fallback(explicit_realm),
                 **key_open_kwargs(getattr(self, "key_entry", None)))
             with upstream:
                 chat_obj = aggregate_stream(upstream, model, None)
@@ -31591,7 +31596,7 @@ class Handler(BaseHTTPRequestHandler):
                     custom_names, request_meta, ns_map, fp, t_start)
             upstream, account, effort, served_realm = wb_realm_fallback.open_cross_upstream(
                 chat_req, session_key=session_key, target_realm=req_realm,
-                allow_realm_fallback=wb_realm_fallback.allow_fallback(not explicit_realm),
+                allow_realm_fallback=wb_realm_fallback.allow_fallback(explicit_realm),
                 **key_open_kwargs(getattr(self, "key_entry", None)))
         except PinnedAccountError as exc:
             record_error(model, exc.status, exc.message[:200],
@@ -31985,7 +31990,7 @@ class Handler(BaseHTTPRequestHandler):
                     want_stream, fp, t_start, web_meta)
             upstream, account, effort, served_realm = wb_realm_fallback.open_cross_upstream(
                 chat_req, session_key=session_key, target_realm=req_realm,
-                allow_realm_fallback=wb_realm_fallback.allow_fallback(not explicit_realm),
+                allow_realm_fallback=wb_realm_fallback.allow_fallback(explicit_realm),
                 **key_open_kwargs(getattr(self, "key_entry", None)))
         except PinnedAccountError as exc:
             record_error(model, exc.status, exc.message[:200],
@@ -32649,7 +32654,7 @@ class Handler(BaseHTTPRequestHandler):
                 return self._error(400, key_blocked, "invalid_request_error")
             upstream, account, effort, served_realm = wb_realm_fallback.open_cross_upstream(
                 payload, session_key=session_key, target_realm=req_realm,
-                allow_realm_fallback=wb_realm_fallback.allow_fallback(not explicit_realm),
+                allow_realm_fallback=wb_realm_fallback.allow_fallback(explicit_realm),
                 prebuilt_body=forwarded, defer_egress_success=True,
                 **key_open_kwargs(getattr(self, "key_entry", None)))
         except PinnedAccountError as exc:
