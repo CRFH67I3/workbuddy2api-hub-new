@@ -1,5 +1,7 @@
 # WorkBuddy2API-Hub — 国际版、国内版多账号网关中枢
 
+**简体中文** | [English](README_EN.md)
+
 > [!IMPORTANT]
 > **官方群聊**：[https://t.me/wb2apihub](https://t.me/wb2apihub)
 >
