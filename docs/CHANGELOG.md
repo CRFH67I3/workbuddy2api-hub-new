@@ -11,6 +11,10 @@
   - 新增 [`wb_realm_fallback.py`](../wb_realm_fallback.py) 与 `realm_fallback_chain` 设置（如 `cn>codearts,codearts>cn`，默认空串 = 关闭）；另新增 `realm_fallback_key_realm`（默认 `pin`，设为 `preference` 时 Key 绑定出口不再阻止回退）。当前出口整池限流/无可用账号时按链尝试下一个出口；模型 id 优先按 `unified_models` 解析到目标出口，其次在同名可服务时沿用。
   - [`wb_proxy.py`](../wb_proxy.py) 的 3 个 WorkBuddy 与 3 个 CodeArts 开流分支接入；默认关闭时逐字节走原路径。
   - 新增 [`tests/_test_realm_fallback_chain.py`](../tests/_test_realm_fallback_chain.py)。
+- **用量页统计范围跟随顶栏出口（新增「全部」）**：
+  - [`wb_proxy.py`](../wb_proxy.py) 的 `/usage/board` 新增 `realm` 参数（`intl` / `cn` / `codearts` / `all`，缺省 `all`）：`_build_usage_board()` 把范围传给 analytics 折叠、时间序列、热力图、环比与性能矩阵，缓存按 `(区间, realm)` 分区；切到具体出口时不再先预热全出口折叠，少一次全量扫描，面板「正在后台计算用量」的等待明显缩短。
+  - [`dashboard.html`](../dashboard.html) 用量页的 `analyticsQuery()` / `usageBoardQuery()` / 「最近请求」/「模型积分趋势」统一走 `usageScopeRealm()`；顶栏新增「全部」选项（仅用量页可见，默认全部），离开用量页时自动收回网关默认出口。
+  - 新增 [`tests/_test_usage_board_realm.py`](../tests/_test_usage_board_realm.py) 与 [`tests/_test_usage_realm_scope.js`](../tests/_test_usage_realm_scope.js)。
 
 ## v2.4.2
 
