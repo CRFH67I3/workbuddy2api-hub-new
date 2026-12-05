@@ -3,6 +3,10 @@
 - **CodeArts 行可按同名模型估算价格（默认关闭）**：
   - [`wb_settings.py`](../wb_settings.py) 新增 `codearts_pricing_estimate` 开关（默认 `false`），[`wb_pricing.py`](../wb_pricing.py) 的 `codearts:unpriced` 分支在开关打开时先剥掉 CodeArts 的路线/快照后缀（`-1017` / `-9999`），再按同名模型查策略表估价；查不到策略的仍返回不可计价，绝不猜价。关闭时行为与从前逐字节一致。
   - 新增 [`tests/_test_codearts_pricing_estimate.py`](../tests/_test_codearts_pricing_estimate.py)（默认关闭 / 打开后估价 / 未知模型不臆造 / WB 行不受影响）。
+- **可配置的统计层模型别名归并（默认关闭）**：
+  - 新增 [`wb_stats_alias.py`](../wb_stats_alias.py) 与 `wb_settings.stats_model_aliases` 设置：`{别名: 主 id}`（键按小写匹配），默认空表 = 原行为逐字节不变。
+  - [`wb_proxy.py`](../wb_proxy.py) 在四个统计折叠点（主折叠 / analytics 折叠 / 性能矩阵整段重建 / 性能矩阵增量重建）应用归并；`recent_usage()` 的原始流水行保持原 id，请求路由与日志不受影响。
+  - 新增 [`tests/_test_stats_model_aliases.py`](../tests/_test_stats_model_aliases.py)。
 
 ## v2.4.2
 

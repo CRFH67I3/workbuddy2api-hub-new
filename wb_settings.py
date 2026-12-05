@@ -73,6 +73,7 @@ PRICING_VARIANT_INHERIT_KEY = "pricing_variant_inherit"
 # and only an explicit false turns the feature off.
 PRICING_ENABLED_KEY = "pricing_enabled"
 CODEARTS_PRICING_ESTIMATE_KEY = "codearts_pricing_estimate"
+STATS_MODEL_ALIASES_KEY = "stats_model_aliases"
 # Whether the panel's account section is collapsed. Missing, or anything that is
 # not the boolean true, reads as expanded: a fresh install and a value a hand
 # edit or an older client left behind both keep the default view, and only an
@@ -2030,6 +2031,24 @@ def set_codearts_pricing_estimate_enabled(accounts_dir, enabled):
         data[CODEARTS_PRICING_ESTIMATE_KEY] = enabled
         save(accounts_dir, data)
     return enabled
+
+
+def stats_model_aliases(accounts_dir):
+    """统计层模型别名表（默认空表 = 不归并）。"""
+    import wb_stats_alias
+    return wb_stats_alias.normalize_aliases(load(accounts_dir).get(STATS_MODEL_ALIASES_KEY))
+
+
+def set_stats_model_aliases(accounts_dir, raw):
+    """保存统计层别名表；坏条目被忽略，返回值是归一化后的表。"""
+    import wb_stats_alias
+    cleaned = wb_stats_alias.normalize_aliases(raw)
+    with _lock:
+        data = load(accounts_dir)
+        data[STATS_MODEL_ALIASES_KEY] = cleaned
+        save(accounts_dir, data)
+    wb_stats_alias.reset_cache()
+    return cleaned
 
 
 def ui_language(accounts_dir):
