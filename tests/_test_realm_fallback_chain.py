@@ -273,7 +273,8 @@ class RealmFallbackTests(unittest.TestCase):
         try:
             self.assertEqual(rf.model_for("kimi-k3.1-pro", "codearts",
                                           allowed_models=["kimi-k3.1-pro"]), "kimi-k3")
-            self.assertIn(("kimi-k3", True), seen)
+            # 先按「目录证明」（allow_unknown=False）试，通过了就不再退到宽松模式。
+            self.assertIn(("kimi-k3", False), seen)
         finally:
             rf.serves = original_serves
 

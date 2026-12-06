@@ -261,27 +261,37 @@ def model_for(model, target_realm, allowed=None, allowed_models=None):
     model = str(model or "").strip()
     if not model:
         return ""
-    candidates = {}
+    candidates = []
+    seen = set()
 
     def add(value, explicit=False):
+        """有序去重：同一个 id 允许出现两次（先「要目录证明」，再「显式可信」）。"""
         value = str(value or "").strip()
-        if value:
-            candidates[value] = candidates.get(value, False) or explicit
+        if not value:
+            return
+        marker = (value, bool(explicit))
+        if marker in seen:
+            return
+        seen.add(marker)
+        candidates.append(marker)
 
     try:
         import wb_settings
         directory = _accounts_dir()
-        # 先按「统一模型表 + 反查」把别的出口的 id 翻成本出口的 id；这是
+        # 顺序：先按「统一模型表 + 反查」把别的出口的 id 翻成本出口的 id；这是
         # 回退能否真正成功的关键（CA 的 -1017 在国内版上游不存在）。
         resolved, translated = wb_settings.resolve_exit_model(
             model, target_realm, directory)
         if translated and resolved:
+            # 先要求目录证明；目录里没有（或冷目录）时再退回「显式映射可信」。
+            add(resolved, False)
             add(resolved, True)
         # 入口改写遇到多条等价映射会拒绝猜测；回退这里可以把所有候选都交
         # 给 serves 按目标出口的真实目录筛一遍（例如 kimi-k3 在 cn 侧既可能
         # 叫 kimi-k3-1 也可能叫 kimi-k3.1-pro，只有目录知道是哪个）。
         for candidate in wb_settings.reverse_exit_candidates(
                 model, target_realm, directory):
+            add(candidate, False)
             add(candidate, True)
         mapped = wb_settings.resolve_unified_model(model, target_realm, directory)
         if mapped:
@@ -289,7 +299,7 @@ def model_for(model, target_realm, allowed=None, allowed_models=None):
     except Exception:
         pass
     add(model)
-    for candidate, explicit in candidates.items():
+    for candidate, explicit in candidates:
         if not _model_allowed(candidate, model, allowed_models):
             continue
         if serves(target_realm, candidate, allowed, allow_unknown=explicit):

@@ -12,6 +12,7 @@ import json
 import os
 import sys
 import tempfile
+import time
 import unittest
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
@@ -237,6 +238,25 @@ class FallbackModelResolutionTests(unittest.TestCase):
         self.assertEqual(self.rf.model_for("kimi-k3", "cn"), "kimi-k3.1-pro")
         self.assertIn("kimi-k3.1-pro", seen)
 
+    def test_catalog_proof_is_preferred_before_trusting_the_mapping(self):
+        """同一个候选先按「目录证明」试，再退到「显式映射可信」。"""
+        wb_settings.set_unified_models(self.dir, {
+            "deepseek-v4.1-flash": {"cn": "deepseek-v4.1-flash",
+                                    "codearts": "deepseek-v4.1-flash-1017"},
+        })
+        wb_settings.set_unified_models_enabled(self.dir, True)
+        seen = []
+
+        def strict_then_lenient(realm, model, allowed=None, **kw):
+            seen.append((model, bool(kw.get("allow_unknown"))))
+            return kw.get("allow_unknown") is True
+
+        self.rf.serves = strict_then_lenient
+        self.assertEqual(self.rf.model_for("deepseek-v4.1-flash-1017", "cn"),
+                         "deepseek-v4.1-flash")
+        self.assertEqual(seen[0], ("deepseek-v4.1-flash", False))
+        self.assertIn(("deepseek-v4.1-flash", True), seen)
+
     def test_unknown_id_is_not_guessed(self):
         self.rf.serves = lambda realm, model, allowed=None, **kw: False
         self.assertEqual(self.rf.model_for("totally-unknown-xyz", "cn"), "")
@@ -353,6 +373,28 @@ class ServesCatalogGateTests(unittest.TestCase):
         finally:
             self.proxy.fetch_models = original
         self.assertEqual(calls, [], "回退判定不该在请求线程里联网拉目录")
+
+
+class CodeartsStatusTests(unittest.TestCase):
+    """CodeArts 自身 422（参数/模型被拒）要归 4xx，不是 502。"""
+
+    def _handler(self, captured):
+        handler = object.__new__(self.proxy.Handler)
+        handler._key_id = lambda: "k1"
+        handler._json = lambda code, body: captured.update(code=code, body=body) or code
+        return handler
+
+    def setUp(self):
+        import wb_codearts
+        import wb_proxy
+        self.proxy, self.codearts = wb_proxy, wb_codearts
+
+    def test_messages_422_becomes_400(self):
+        captured = {}
+        exc = self.codearts.CodeArtsError("upstream said no", status=422)
+        self.proxy.Handler._codearts_anthropic_error(
+            self._handler(captured), "m", exc, time.time(), "codearts")
+        self.assertEqual(captured["code"], 400, captured)
 
 
 class SseStatusTests(unittest.TestCase):
