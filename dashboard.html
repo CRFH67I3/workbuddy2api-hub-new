@@ -23125,6 +23125,13 @@ async function saveUsageModelSettings(btn){
     const target=((r.querySelector('.sa-target').value)||'').trim();
     if(alias && target) aliases[alias]=target;
   }
+  // 读不到任何行时不要用空表覆盖既有配置：那会把运营者已经配好的归并
+  // 静默清空（渲染失败、DOM 还没建好都会走到这里）。
+  const existing=(window.CURRENT_SETTINGS&&window.CURRENT_SETTINGS.stats_model_aliases)||{};
+  if(!rows.length && Object.keys(existing).length){
+    toast('归并表还没渲染出来，请刷新页面后重试（未提交，避免清空现有配置）', 'warn');
+    return;
+  }
   const estimateBox=document.getElementById('setCodeartsPricingEstimate');
   const estimate=!!(estimateBox&&estimateBox.checked);
   if(btn) btn.disabled=true;
