@@ -277,6 +277,12 @@ def model_for(model, target_realm, allowed=None, allowed_models=None):
             model, target_realm, directory)
         if translated and resolved:
             add(resolved, True)
+        # 入口改写遇到多条等价映射会拒绝猜测；回退这里可以把所有候选都交
+        # 给 serves 按目标出口的真实目录筛一遍（例如 kimi-k3 在 cn 侧既可能
+        # 叫 kimi-k3-1 也可能叫 kimi-k3.1-pro，只有目录知道是哪个）。
+        for candidate in wb_settings.reverse_exit_candidates(
+                model, target_realm, directory):
+            add(candidate, True)
         mapped = wb_settings.resolve_unified_model(model, target_realm, directory)
         if mapped:
             add(mapped, mapped != model)

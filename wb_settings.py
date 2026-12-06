@@ -1833,6 +1833,36 @@ def resolve_exit_model(name, realm, directory):
     return name, False
 
 
+def reverse_exit_candidates(name, realm, directory):
+    """``name`` 是别的出口的真实 id 时，返回本出口所有可能的等价 id。
+
+    与 :func:`resolve_exit_model` 的区别：那里遇到多条等价映射就拒绝猜测
+    （入口改写没有目录上下文，猜错就是换模型）；这里把所有候选交回调用方，
+    由它用「本出口目录/账号是否真的服务」逐个筛选后再决定。
+    """
+    out = []
+    if not isinstance(name, str) or not name.strip():
+        return out
+    current = name.strip()
+    r = str(realm or "").strip().lower()
+    if not r:
+        return out
+    table = effective_unified_models(directory)
+    if not table:
+        return out
+    low = current.lower()
+    for _alias, mapping in table.items():
+        mapping = mapping or {}
+        target = str(mapping.get(r) or "").strip()
+        if not target or target == current:
+            continue
+        if any(str(value or "").strip().lower() == low
+               for key, value in mapping.items() if key != r):
+            if target not in out:
+                out.append(target)
+    return out
+
+
 def set_claude_aliases_enabled(accounts_dir, enabled):
     enabled = bool(enabled)
     with _lock:

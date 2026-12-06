@@ -137,6 +137,19 @@ class ExitTranslationAmbiguityTests(unittest.TestCase):
         self.assertEqual(wb_settings.resolve_exit_model("shared-id", "cn", self.dir),
                          ("shared-id", False))
 
+    def test_ambiguous_reverse_is_resolved_by_the_target_catalog(self):
+        """两条行都映射到 CA 的 kimi-k3 时，回退到 cn 要能用目录挑对名字。"""
+        wb_settings.set_unified_models(self.dir, {
+            "kimi-k3-1": {"cn": "kimi-k3-1", "codearts": "kimi-k3"},
+            "kimi-k3.1-pro": {"cn": "kimi-k3.1-pro", "codearts": "kimi-k3"},
+        })
+        wb_settings.set_unified_models_enabled(self.dir, True)
+        candidates = wb_settings.reverse_exit_candidates("kimi-k3", "cn", self.dir)
+        self.assertEqual(sorted(candidates), ["kimi-k3-1", "kimi-k3.1-pro"])
+        # 入口改写仍然拒绝猜测（那里没有目录上下文）。
+        self.assertEqual(wb_settings.resolve_exit_model("kimi-k3", "cn", self.dir),
+                         ("kimi-k3", False))
+
     def test_case_only_difference_is_normalized(self):
         wb_settings.set_unified_models(self.dir, {
             "glm-flash": {"cn": "GLM-5.2", "intl": "glm-5.2"},
@@ -206,6 +219,23 @@ class FallbackModelResolutionTests(unittest.TestCase):
         self.assertEqual(got, "deepseek-v4.1-flash")
         self.assertIn("deepseek-v4.1-flash", seen)
         self.assertNotIn("deepseek-v4.1-flash-1017", seen)
+
+    def test_ambiguous_reverse_tries_every_catalog_candidate(self):
+        """kimi-k3 在 cn 侧有两个可能名字，目录里只有其中一个时选它。"""
+        wb_settings.set_unified_models(self.dir, {
+            "kimi-k3-1": {"cn": "kimi-k3-1", "codearts": "kimi-k3"},
+            "kimi-k3.1-pro": {"cn": "kimi-k3.1-pro", "codearts": "kimi-k3"},
+        })
+        wb_settings.set_unified_models_enabled(self.dir, True)
+        seen = []
+
+        def only_dotted(realm, model, allowed=None, **kw):
+            seen.append(model)
+            return model == "kimi-k3.1-pro"
+
+        self.rf.serves = only_dotted
+        self.assertEqual(self.rf.model_for("kimi-k3", "cn"), "kimi-k3.1-pro")
+        self.assertIn("kimi-k3.1-pro", seen)
 
     def test_unknown_id_is_not_guessed(self):
         self.rf.serves = lambda realm, model, allowed=None, **kw: False
