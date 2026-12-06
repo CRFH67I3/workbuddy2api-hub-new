@@ -155,17 +155,34 @@ def serves(realm, model, allowed=None, allow_unknown=False):
         return False
     if texts is None:
         return False
-    # `count_ready` 只问「有没有账号 ready」，并不核对这个 id 在不在该出口的
-    # 目录里。别的出口的专用 id（如 CodeArts 的 -1017）因此会被判成「能服务」，
+    # `count_ready` 只问「有没有账号 ready」，并不核对这个 id 在不在该出口能服务
+    # 的集合里。别的出口的专用 id（如 CodeArts 的 -1017）因此会被判成「能服务」，
     # 打到上游换一个 400。没有显式映射的「同名猜测」必须由目录证明。
+    #
+    # 只读进程内已经抓到的目录，绝不在这里联网：回退发生在主出口刚被限流的请求
+    # 线程里，`fetch_models()` 在缓存未命中时会同步拉上游（最多 ~20s，还持
+    # `_catalog_lock`），那会把一个退避中的请求变成二十秒的等待。
     if not allow_unknown:
         try:
-            entries = proxy.fetch_models(realm)
-            known = {str(mid).strip().lower() for mid, _meta in (entries or [])}
+            cached = (getattr(proxy, "_models_cache", {}) or {}).get(realm) or {}
+            meta = (getattr(proxy, "_catalog_meta", {}) or {}).get(realm) or {}
+            # `/v1/models` 的清单只保留 UI 排序表里的 id（内置 39 个模型里只宣传
+            # 14 个），拿它当「能服务的全集」会把 25 个真实模型误判成不可用。
+            # 因此：只有数据来自上游时才用它否决，并把内置快照一并算作证据。
+            if str(meta.get("source") or "") in ("remote", "cache", "archive"):
+                known = {str(mid).strip().lower()
+                         for mid, _meta in (cached.get("data") or [])}
+                static = getattr(proxy.wb_catalog,
+                                 "STATIC_CN_MODELS" if realm == "cn" else "STATIC_INTL_MODELS",
+                                 ()) or ()
+                for item in static:
+                    mid = item.get("id") if isinstance(item, dict) else item
+                    if mid:
+                        known.add(str(mid).strip().lower())
+                if known and str(model or "").strip().lower() not in known:
+                    return False
         except Exception:
-            known = set()
-        if known and str(model or "").strip().lower() not in known:
-            return False
+            pass
     try:
         return texts.count_ready(realm=realm, model=model, allowed=allowed) > 0
     except Exception:

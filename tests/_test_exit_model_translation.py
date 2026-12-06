@@ -202,6 +202,70 @@ class FallbackModelResolutionTests(unittest.TestCase):
         self.assertEqual(self.rf.model_for("totally-unknown-xyz", "cn"), "")
 
 
+class ServesCatalogGateTests(unittest.TestCase):
+    """目录门禁本身：只读内存目录、内置快照算证据、显式映射可越过。"""
+
+    def setUp(self):
+        import wb_proxy
+        import wb_realm_fallback as rf
+        self.proxy, self.rf = wb_proxy, rf
+        self.dir = os.environ["ACCOUNTS_DIR"]
+        self.old_dir = self.proxy.ACCOUNTS_DIR
+        self.proxy.ACCOUNTS_DIR = self.dir
+
+        class ReadyTexts(object):
+            def count_ready(self, realm=None, model=None, allowed=None, **kw):
+                return 1
+
+        self._pools = self.proxy._ensure_pools
+        self.proxy._ensure_pools = lambda: (ReadyTexts(), None)
+        self._cache = self.proxy._models_cache
+        self._meta = self.proxy._catalog_meta
+
+    def tearDown(self):
+        self.proxy._ensure_pools = self._pools
+        self.proxy._models_cache = self._cache
+        self.proxy._catalog_meta = self._meta
+        self.proxy.ACCOUNTS_DIR = self.old_dir
+
+    def _catalog(self, source, ids):
+        self.proxy._models_cache = {"cn": {"at": 0.0,
+                                           "data": [(mid, {}) for mid in ids]}}
+        self.proxy._catalog_meta = {"cn": {"source": source}}
+
+    def test_foreign_id_is_refused_without_explicit_mapping(self):
+        self._catalog("remote", ["deepseek-v4.1-flash", "glm-5.2"])
+        self.assertFalse(self.rf.serves("cn", "deepseek-v4.1-flash-1017"))
+        self.assertTrue(self.rf.serves("cn", "deepseek-v4.1-flash"))
+        self.assertTrue(self.rf.serves("cn", "deepseek-v4.1-flash-1017",
+                                       allow_unknown=True))
+
+    def test_bundled_catalog_never_vetoes(self):
+        # 只有内置快照时不能否决：那只是「宣传清单」，漏掉真实模型。
+        self._catalog("bundled", ["deepseek-v4.1-flash"])
+        self.assertTrue(self.rf.serves("cn", "deepseek-v4-flash"))
+
+    def test_static_snapshot_counts_as_evidence(self):
+        static = getattr(self.proxy.wb_catalog, "STATIC_CN_MODELS", ()) or ()
+        ids = [item.get("id") if isinstance(item, dict) else item for item in static]
+        ids = [mid for mid in ids if mid]
+        self.assertTrue(ids, "内置 cn 快照为空，测试失去意义")
+        self._catalog("remote", ["deepseek-v4.1-flash"])
+        self.assertTrue(self.rf.serves("cn", ids[0]))
+
+    def test_serves_never_calls_fetch_models(self):
+        calls = []
+        original = getattr(self.proxy, "fetch_models")
+        self.proxy.fetch_models = lambda *a, **kw: calls.append(a) or []
+        try:
+            self._catalog("remote", ["deepseek-v4.1-flash"])
+            self.rf.serves("cn", "deepseek-v4.1-flash")
+            self.rf.serves("cn", "glm-5.2")
+        finally:
+            self.proxy.fetch_models = original
+        self.assertEqual(calls, [], "回退判定不该在请求线程里联网拉目录")
+
+
 class SseStatusTests(unittest.TestCase):
     def test_request_scoped_codes_stay_400(self):
         import wb_proxy

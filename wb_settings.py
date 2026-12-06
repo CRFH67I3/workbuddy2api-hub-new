@@ -1810,6 +1810,10 @@ def resolve_exit_model(name, realm, directory):
     if not table:
         return name, False
     low = current.lower()
+    # 本出口自己就有这个 id：原样直通，不要因为别的行也提到它就改写成别的模型。
+    for _alias, mapping in table.items():
+        if str((mapping or {}).get(r) or "").strip() == current:
+            return name, False
     # 同一个 id 撞上多条映射时不能「先到先得」：那会按 settings.json 的键顺序
     # 静默换成一个不同的模型。只有所有命中行给出同一个目标才翻译。
     targets = set()

@@ -33043,6 +33043,23 @@ class Handler(BaseHTTPRequestHandler):
             # 这条路径以前既不判状态码也不记用量：池空被报成 502，运营者从
             # usage.jsonl 里根本看不到这次失败。
             message = str(exc)
+            upstream_code = getattr(exc, "code", None)
+            if upstream_code in (400, 422):
+                detail = ""
+                try:
+                    raw = read_http_error(exc, 300)
+                    detail = (raw.decode("utf-8", "replace")
+                              if isinstance(raw, (bytes, bytearray)) else str(raw or ""))
+                except Exception:
+                    detail = ""
+                record_error(model, 400, message,
+                             elapsed_ms=int((time.time() - t_start) * 1000),
+                             account=getattr(exc, "account_uid", None),
+                             key=self._key_id(), realm="codearts")
+                return self._anthropic_error(
+                    400, "upstream rejected the request: %s%s"
+                    % (message, (" - " + detail.strip()) if detail.strip() else ""),
+                    "invalid_request_error")
             status = 503 if message.startswith("no usable account") else 502
             record_error(model, status, message,
                          elapsed_ms=int((time.time() - t_start) * 1000),
