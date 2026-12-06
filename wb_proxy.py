@@ -2266,6 +2266,23 @@ def upstream_failure_response(handler, model, exc, t_start, key_id=None):
     判断；收到这里后，状态码只有一个决定点，用量行与客户端看到的是同一个。
     """
     message = str(exc)
+    # 上游 400/422 是「这个请求本身不对」（模型名该出口不认识、参数非法），
+    # 换账号也修不好，把它报成 502 只会让客户端以为链路故障、反复重试。
+    # 保持 4xx 并把上游原话带回去，客户端才看得懂该改什么。
+    upstream_code = getattr(exc, "code", None)
+    if upstream_code in (400, 422):
+        detail = ""
+        try:
+            raw = read_http_error(exc, 300)
+            detail = raw.decode("utf-8", "replace") if isinstance(raw, (bytes, bytearray)) else str(raw or "")
+        except Exception:
+            detail = ""
+        record_error(model, 400, message, elapsed_ms=int((time.time() - t_start) * 1000),
+                     account=getattr(exc, "account_uid", None), key=key_id)
+        return handler._error(
+            400, "upstream rejected the request: %s%s"
+            % (message, (" - " + detail.strip()) if detail.strip() else ""),
+            "invalid_request_error")
     status = 503 if message.startswith("no usable account") else 502
     record_error(model, status, message,
                  elapsed_ms=int((time.time() - t_start) * 1000),
@@ -13486,6 +13503,8 @@ def runtime_settings_view():
         "model_aliases_enabled": wb_settings.model_aliases_enabled(ACCOUNTS_DIR),
         "unified_models": wb_settings.unified_models(ACCOUNTS_DIR),
         "unified_models_enabled": wb_settings.unified_models_enabled(ACCOUNTS_DIR),
+        "codearts_pricing_estimate": wb_settings.codearts_pricing_estimate_enabled(ACCOUNTS_DIR),
+        "stats_model_aliases": wb_settings.stats_model_aliases(ACCOUNTS_DIR),
         # 客户端直连用的两张表：claude-* 前缀映射、推理档位别名。返回生效值
         # （环境变量与内置默认已合并），面板只需展示与覆盖。
         "claude_aliases": wb_settings.effective_claude_aliases(ACCOUNTS_DIR),
@@ -13551,6 +13570,10 @@ def runtime_settings_view():
             all_restriction_holds(),
         "realm_fallback_enabled":
             wb_settings.realm_fallback_enabled(ACCOUNTS_DIR),
+        "realm_fallback_chain": wb_settings.realm_fallback_chain(ACCOUNTS_DIR),
+        "realm_fallback_key_realm": (
+            "preference" if wb_settings.realm_fallback_key_is_preference(ACCOUNTS_DIR)
+            else "pin"),
         "account_max_concurrent":
             wb_settings.account_max_concurrent(ACCOUNTS_DIR),
         "account_max_concurrent_max":
@@ -14636,8 +14659,13 @@ def resolve_unified_model_in_payload(payload, realm):
     if "model" not in payload:
         return payload
     try:
-        payload["model"] = wb_settings.resolve_unified_model(
-            payload.get("model"), realm, ACCOUNTS_DIR)
+        original = payload.get("model")
+        resolved, translated = wb_settings.resolve_exit_model(
+            original, realm, ACCOUNTS_DIR)
+        payload["model"] = resolved
+        if translated:
+            log("model      : %r is not served by %s; using %r from the unified table"
+                % (original, realm, resolved), tag="catalog")
     except Exception:
         pass
     return payload
@@ -29054,6 +29082,20 @@ class Handler(BaseHTTPRequestHandler):
                                    "invalid_request_error")
             wb_settings.set_unified_models_enabled(ACCOUNTS_DIR, raw)
             reply["unified_models_enabled"] = raw
+        if "codearts_pricing_estimate" in payload:
+            raw = payload.get("codearts_pricing_estimate")
+            if not isinstance(raw, bool):
+                return self._error(400, "codearts_pricing_estimate must be true or false",
+                                   "invalid_request_error")
+            reply["codearts_pricing_estimate"] = \
+                wb_settings.set_codearts_pricing_estimate_enabled(ACCOUNTS_DIR, raw)
+        if "stats_model_aliases" in payload:
+            raw = payload.get("stats_model_aliases")
+            if not isinstance(raw, dict):
+                return self._error(400, "stats_model_aliases must be an object",
+                                   "invalid_request_error")
+            reply["stats_model_aliases"] = wb_settings.set_stats_model_aliases(
+                ACCOUNTS_DIR, raw)
         if "claude_aliases" in payload:
             try:
                 cleaned = wb_settings.set_claude_aliases(
@@ -29329,6 +29371,18 @@ class Handler(BaseHTTPRequestHandler):
                                    "invalid_request_error")
             wb_settings.set_realm_fallback_enabled(ACCOUNTS_DIR, raw)
             reply["realm_fallback_enabled"] = raw
+        if "realm_fallback_chain" in payload:
+            try:
+                reply["realm_fallback_chain"] = wb_settings.set_realm_fallback_chain(
+                    ACCOUNTS_DIR, payload.get("realm_fallback_chain"))
+            except ValueError as exc:
+                return self._error(400, str(exc), "invalid_request_error")
+        if "realm_fallback_key_realm" in payload:
+            try:
+                reply["realm_fallback_key_realm"] = wb_settings.set_realm_fallback_key_realm(
+                    ACCOUNTS_DIR, payload.get("realm_fallback_key_realm"))
+            except ValueError as exc:
+                return self._error(400, str(exc), "invalid_request_error")
         if "restriction_hold_seconds" in payload:
             raw = payload.get("restriction_hold_seconds")
             try:
@@ -32163,8 +32217,9 @@ class Handler(BaseHTTPRequestHandler):
                                          "upstream %s: %s" % (exc.code, detail))
         except Exception as exc:
             message = str(exc)
-            low = message.lower()
-            status = 503 if ("no account" in low or "no enabled account" in low) else 502
+            # 池空的真实文案是 "no usable account for realm ..."；只匹配
+            # "no account" 永远命中不了，会把该等的 503 报成该查的 502。
+            status = 503 if message.startswith("no usable account") else 502
             record_error(model, status, message,
                          elapsed_ms=int((time.time() - t_start) * 1000),
                          account=getattr(exc, "account_uid", None),
@@ -32985,8 +33040,17 @@ class Handler(BaseHTTPRequestHandler):
         except RateLimited as exc:
             return self._anthropic_rate_limited(exc)
         except Exception as exc:
-            return self._anthropic_error(502, "upstream unreachable: %s" % exc,
-                                         "api_error")
+            # 这条路径以前既不判状态码也不记用量：池空被报成 502，运营者从
+            # usage.jsonl 里根本看不到这次失败。
+            message = str(exc)
+            status = 503 if message.startswith("no usable account") else 502
+            record_error(model, status, message,
+                         elapsed_ms=int((time.time() - t_start) * 1000),
+                         account=getattr(exc, "account_uid", None),
+                         key=self._key_id(), realm="codearts")
+            if status == 503:
+                message += " - add or enable one at the dashboard (/)"
+            return self._anthropic_error(status, message, "api_error")
         with upstream:
             if want_stream:
                 return self._messages_stream_response(

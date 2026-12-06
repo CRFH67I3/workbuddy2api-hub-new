@@ -155,6 +155,17 @@ def serves(realm, model, allowed=None, allow_unknown=False):
         return False
     if texts is None:
         return False
+    # `count_ready` 只问「有没有账号 ready」，并不核对这个 id 在不在该出口的
+    # 目录里。别的出口的专用 id（如 CodeArts 的 -1017）因此会被判成「能服务」，
+    # 打到上游换一个 400。没有显式映射的「同名猜测」必须由目录证明。
+    if not allow_unknown:
+        try:
+            entries = proxy.fetch_models(realm)
+            known = {str(mid).strip().lower() for mid, _meta in (entries or [])}
+        except Exception:
+            known = set()
+        if known and str(model or "").strip().lower() not in known:
+            return False
     try:
         return texts.count_ready(realm=realm, model=model, allowed=allowed) > 0
     except Exception:
@@ -228,20 +239,15 @@ def model_for(model, target_realm, allowed=None, allowed_models=None):
     try:
         import wb_settings
         directory = _accounts_dir()
+        # 先按「统一模型表 + 反查」把别的出口的 id 翻成本出口的 id；这是
+        # 回退能否真正成功的关键（CA 的 -1017 在国内版上游不存在）。
+        resolved, translated = wb_settings.resolve_exit_model(
+            model, target_realm, directory)
+        if translated and resolved:
+            add(resolved, True)
         mapped = wb_settings.resolve_unified_model(model, target_realm, directory)
         if mapped:
             add(mapped, mapped != model)
-        table = wb_settings.effective_unified_models(directory)
-        for name, mapping in table.items():
-            mapping = mapping or {}
-            target = mapping.get(target_realm)
-            if not target:
-                continue
-            source_match = (str(name).lower() == model.lower()
-                            or any(str(value).lower() == model.lower()
-                                   for value in mapping.values()))
-            if source_match:
-                add(target, True)
     except Exception:
         pass
     add(model)

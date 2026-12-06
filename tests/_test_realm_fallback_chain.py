@@ -285,7 +285,30 @@ class RealmFallbackTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             wb_settings.set_realm_fallback_chain(os.environ["ACCOUNTS_DIR"], "cn>nowhere")
         with self.assertRaises(ValueError):
+            wb_settings.set_realm_fallback_chain(
+                os.environ["ACCOUNTS_DIR"], "cn>codearts,cn>nowhere")
+        self.assertEqual(wb_settings.realm_fallback_chain(os.environ["ACCOUNTS_DIR"]),
+                         "cn>codearts")
+        self.assertEqual(wb_settings.set_realm_fallback_chain(
+            os.environ["ACCOUNTS_DIR"], "cn>codearts，codearts>cn"),
+                         "cn>codearts，codearts>cn")
+        with self.assertRaises(ValueError):
             wb_settings.set_realm_fallback_chain(os.environ["ACCOUNTS_DIR"], 123)
+
+    def test_panel_settings_roundtrip(self):
+        directory = os.environ["ACCOUNTS_DIR"]
+        self.assertEqual(wb_settings.set_realm_fallback_chain(
+            directory, "intl>codearts,cn>codearts"), "intl>codearts,cn>codearts")
+        self.assertEqual(wb_settings.set_realm_fallback_key_realm(directory, "preference"),
+                         "preference")
+        self.assertTrue(wb_settings.realm_fallback_key_is_preference(directory))
+        self.assertEqual(wb_settings.set_stats_model_aliases(directory, {
+            "deepseek-v4.1-flash-1017": "deepseek-v4.1-flash"}),
+                         {"deepseek-v4.1-flash-1017": "deepseek-v4.1-flash"})
+        self.assertTrue(wb_settings.set_codearts_pricing_estimate_enabled(directory, True))
+        self.assertTrue(wb_settings.codearts_pricing_estimate_enabled(directory))
+        with self.assertRaises(ValueError):
+            wb_settings.set_realm_fallback_key_realm(directory, "sometimes")
 
     def test_falls_back_to_proxy_accounts_dir_and_proxy_wires_explicit_flag(self):
         wb_settings.set_realm_fallback_chain(os.environ["ACCOUNTS_DIR"], "cn>codearts")
