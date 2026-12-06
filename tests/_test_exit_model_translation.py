@@ -127,6 +127,16 @@ class ExitTranslationAmbiguityTests(unittest.TestCase):
         self.assertFalse(translated)
         self.assertEqual(resolved, "shared-id")
 
+    def test_own_exit_id_wins_over_a_peer_column(self):
+        """本出口自己就有这个 id 时不能被别的行改写成另一个模型。"""
+        wb_settings.set_unified_models(self.dir, {
+            "row-a": {"cn": "alpha", "codearts": "shared-id"},
+            "row-b": {"cn": "shared-id", "intl": "zzz"},
+        })
+        wb_settings.set_unified_models_enabled(self.dir, True)
+        self.assertEqual(wb_settings.resolve_exit_model("shared-id", "cn", self.dir),
+                         ("shared-id", False))
+
     def test_case_only_difference_is_normalized(self):
         wb_settings.set_unified_models(self.dir, {
             "glm-flash": {"cn": "GLM-5.2", "intl": "glm-5.2"},
@@ -244,14 +254,63 @@ class ServesCatalogGateTests(unittest.TestCase):
         # 只有内置快照时不能否决：那只是「宣传清单」，漏掉真实模型。
         self._catalog("bundled", ["deepseek-v4.1-flash"])
         self.assertTrue(self.rf.serves("cn", "deepseek-v4-flash"))
+        # 换成压根不在任何目录里的 id：证明上面的断言不是空转（这个 id 在
+        # armed 分支里一定会被拒）。
+        self.assertTrue(self.rf.serves("cn", "not-in-any-catalog-xyz"))
+        self._catalog("remote", ["deepseek-v4.1-flash"])
+        self.assertFalse(self.rf.serves("cn", "not-in-any-catalog-xyz"))
+
+    def test_malformed_cache_shape_fails_open(self):
+        """缓存形状变了要 fail-open（不否决），不能静默变成误拒。"""
+        saved = getattr(self.proxy.wb_catalog, "STATIC_CN_MODELS", None)
+        # 清空内置快照，单独观察缓存形状这一路。
+        self.proxy.wb_catalog.STATIC_CN_MODELS = []
+        self.proxy._catalog_meta = {"cn": {"source": "remote"}}
+        try:
+            self.proxy._models_cache = {"cn": {"at": 0.0,
+                                               "data": ["not-a-pair-element"]}}
+            self.assertTrue(self.rf.serves("cn", "deepseek-v4.1-flash-1017"))
+            self.proxy._models_cache = {"cn": ["shape-drifted"]}
+            self.assertTrue(self.rf.serves("cn", "deepseek-v4.1-flash-1017"))
+            # 形状正确且确实不含它时，仍然要拦。
+            self.proxy._models_cache = {"cn": {"at": 0.0,
+                                               "data": [("deepseek-v4.1-flash", {})]}}
+            self.assertFalse(self.rf.serves("cn", "deepseek-v4.1-flash-1017"))
+        finally:
+            if saved is None:
+                delattr(self.proxy.wb_catalog, "STATIC_CN_MODELS")
+            else:
+                self.proxy.wb_catalog.STATIC_CN_MODELS = saved
 
     def test_static_snapshot_counts_as_evidence(self):
         static = getattr(self.proxy.wb_catalog, "STATIC_CN_MODELS", ()) or ()
-        ids = [item.get("id") if isinstance(item, dict) else item for item in static]
-        ids = [mid for mid in ids if mid]
+        ids = []
+        for item in static:
+            if isinstance(item, tuple):
+                mid = item[0] if item else None
+            elif isinstance(item, dict):
+                mid = item.get("id")
+            else:
+                mid = item
+            if mid:
+                ids.append(mid)
         self.assertTrue(ids, "内置 cn 快照为空，测试失去意义")
         self._catalog("remote", ["deepseek-v4.1-flash"])
         self.assertTrue(self.rf.serves("cn", ids[0]))
+
+    def test_tuple_shaped_static_entries_are_parsed(self):
+        """内置快照的条目是 ("id", meta) 元组时同样算证据。"""
+        marker = "tuple-shaped-model-xyz"
+        saved = getattr(self.proxy.wb_catalog, "STATIC_CN_MODELS", None)
+        self.proxy.wb_catalog.STATIC_CN_MODELS = [(marker, {"name": "x"})]
+        try:
+            self._catalog("remote", ["deepseek-v4.1-flash"])
+            self.assertTrue(self.rf.serves("cn", marker))
+        finally:
+            if saved is None:
+                delattr(self.proxy.wb_catalog, "STATIC_CN_MODELS")
+            else:
+                self.proxy.wb_catalog.STATIC_CN_MODELS = saved
 
     def test_serves_never_calls_fetch_models(self):
         calls = []

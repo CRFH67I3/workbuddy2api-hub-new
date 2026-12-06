@@ -32935,6 +32935,8 @@ class Handler(BaseHTTPRequestHandler):
             reset_at = time.time() + 2
         elif isinstance(exc, wb_codearts.CodeArtsError) and exc.status == 429:
             status, err_type = 429, "rate_limit_error"
+        elif isinstance(exc, wb_codearts.CodeArtsError) and exc.status in (400, 422):
+            status = 400
         else:
             status = 502
         record_error(model, status, str(exc)[:200], elapsed_ms=elapsed,
@@ -33018,6 +33020,10 @@ class Handler(BaseHTTPRequestHandler):
             reset_at = time.time() + 2
         elif isinstance(exc, wb_codearts.CodeArtsError) and exc.status == 429:
             status, etype = 429, "rate_limit_error"
+        elif isinstance(exc, wb_codearts.CodeArtsError) and exc.status in (400, 422):
+            # 上游 422（参数/模型被拒）是「这个请求不对」，换账号也修不好，
+            # 报成 502 只会让客户端盲重试。
+            status, etype = 400, "invalid_request_error"
         else:
             status, etype = 502, "api_error"
         record_error(model, status, str(exc)[:200],

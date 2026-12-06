@@ -169,17 +169,32 @@ def serves(realm, model, allowed=None, allow_unknown=False):
             # `/v1/models` 的清单只保留 UI 排序表里的 id（内置 39 个模型里只宣传
             # 14 个），拿它当「能服务的全集」会把 25 个真实模型误判成不可用。
             # 因此：只有数据来自上游时才用它否决，并把内置快照一并算作证据。
-            if str(meta.get("source") or "") in ("remote", "cache", "archive"):
-                known = {str(mid).strip().lower()
-                         for mid, _meta in (cached.get("data") or [])}
+            if str(meta.get("source") or "") in ("remote", "cache", "archive", "legacy"):
+                # 形状守卫：缓存一旦换了形状，这里宁可 fail-open（不否决）也
+                # 不要静默反转结论；只接受 {realm: {"data": [(id, meta), ...]}}。
+                payload = cached.get("data") if isinstance(cached, dict) else None
+                known = set()
+                if isinstance(payload, (list, tuple)):
+                    for item in payload:
+                        if isinstance(item, (tuple, list)) and len(item) == 2:
+                            known.add(str(item[0]).strip().lower())
                 static = getattr(proxy.wb_catalog,
                                  "STATIC_CN_MODELS" if realm == "cn" else "STATIC_INTL_MODELS",
                                  ()) or ()
                 for item in static:
-                    mid = item.get("id") if isinstance(item, dict) else item
+                    # 内置快照的条目形状不止一种：("id", meta) 元组、{"id": ...}
+                    # 字典、或裸字符串（见 _free_model_catalog 的同一套判断）。
+                    if isinstance(item, tuple):
+                        mid = item[0] if item else None
+                    elif isinstance(item, dict):
+                        mid = item.get("id")
+                    else:
+                        mid = item
                     if mid:
                         known.add(str(mid).strip().lower())
                 if known and str(model or "").strip().lower() not in known:
+                    log("[realm-fallback] %s 目录里没有 %r（source=%s），跳过"
+                        % (realm, model, meta.get("source")))
                     return False
         except Exception:
             pass
