@@ -72,9 +72,12 @@ import sys
 if __name__ == "__main__":
     # `python -m wb_proxy` / `python wb_proxy.py` execute this file as `__main__`,
     # never under `sys.modules["wb_proxy"]`. Aliasing it up front ensures every
-    # helper module (`wb_realm_fallback`, `wb_stats_alias`, etc.) resolves the
-    # live running module instead of loading a second empty copy with POOL=None.
-    sys.modules.setdefault("wb_proxy", sys.modules[__name__])
+    # helper module resolves the live running module instead of loading a second
+    # empty copy with POOL=None. Guarding on `__dict__ is globals()` also stops
+    # external plain-dict `exec` wrappers from binding `wb_proxy` to a stub.
+    _main_mod = sys.modules.get(__name__)
+    if _main_mod is not None and getattr(_main_mod, "__dict__", None) is globals():
+        sys.modules.setdefault("wb_proxy", _main_mod)
 import threading
 import time
 import urllib.error

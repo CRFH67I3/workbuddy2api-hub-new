@@ -1892,8 +1892,9 @@ def _flatten_content(content):
 def _normalize_bmp_images(messages):
     """Compatibility shim: shared vision image policy handles BMP and friends."""
     try:
+        import wb_gateway_runtime
         import wb_image_format
-        accounts_dir = os.environ.get("ACCOUNTS_DIR") or None
+        accounts_dir = wb_gateway_runtime.resolve_accounts_dir()
         return wb_image_format.normalize_payload({"messages": messages}, accounts_dir)
     except Exception as exc:
         raise CodeArtsBadRequest("图片格式转换失败：%s" % str(exc)[:120])
