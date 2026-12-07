@@ -18,7 +18,7 @@
 This project is for protocol research and personal use only. Use the official client whenever possible, do not log in with your primary account, do not share accounts, and do not use this for commercial resale.
 
 <p align="center">
-  <a href="https://github.com/niyouqianma/workbuddy2api-hub/releases"><img src="https://img.shields.io/badge/Release-v2.4.4-2496ED?style=flat-square" alt="Version 2.4.4"></a>
+  <a href="https://github.com/niyouqianma/workbuddy2api-hub/releases"><img src="https://img.shields.io/badge/Release-v2.4.5-2496ED?style=flat-square" alt="Version 2.4.5"></a>
   <img src="https://img.shields.io/badge/Python-3.9+-blue.svg?style=flat-square" alt="Python">
   <img src="https://img.shields.io/badge/API-OpenAI_Compatible-412991?style=flat-square" alt="OpenAI API">
   <img src="https://img.shields.io/badge/Dual_Realm-Intl_&_CN-0DBD8B?style=flat-square" alt="Dual Realm">
@@ -274,13 +274,6 @@ python tests/run_all.py realm      # Run suites matching "realm"
 ## 7. Changelog
 
 See **[docs/CHANGELOG.md](docs/CHANGELOG.md)** for release notes and full version history.
-
-### Unreleased
-
-- **Fix cross-exit model ids and error codes**: a `-1017`-style id obtained from the CodeArts view is translated to the serving exit's own id through the unified table. Same-name guesses without a mapping must be proven by the exit's catalog, read from process memory only (never fetched on the request thread). Upstream 400/422 now stay 4xx with the original message instead of being masked as 502; an empty pool still returns 503.
-- **Fix statistics aliases and CodeArts estimate caching**: each scan captures one settings snapshot; aliases and estimate changes invalidate aggregates, ETags, checkpoints, rollups, and closed board entries. CodeArts tries the exact model first and only the `-1017`/`-9999` base names.
-- **Fix realm fallback follow-ups**: account and model restrictions are preserved on every hop. Explicit chains are ordered and deduplicated; legacy `intl→cn` applies only when the source has no configured target. Explicit unified mappings can fall back before the CodeArts catalog warms, while same-name guesses still require catalog evidence. Anthropic tool rounds are settled per real stream, account, realm, and effort.
-- **Fix gateway detection when embedded**: Cross-realm fallback, statistics aliases, and pricing no longer mistake the host application for the gateway. Fallback chains and statistics aliases use an explicit directory first, then the initialized gateway's directory (including `--accounts-dir`), then the `ACCOUNTS_DIR` environment variable.
 
 ---
 

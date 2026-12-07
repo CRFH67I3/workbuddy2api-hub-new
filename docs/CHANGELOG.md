@@ -1,13 +1,23 @@
-## Unreleased
+## v2.4.5
 
-- **视觉接口图片格式兼容转换（`image_format_policy`，默认 `auto`）**：
-  - 新增 [`wb_image_format.py`](../wb_image_format.py)：按 MIME + 文件魔数（不依赖扩展名）识别视觉接口常见的“不支持格式并集”（TIFF / SVG / AVIF / HEIC / HEIF / BMP / JP2 / ICO / TGA），按策略 `off | png | jpeg | auto` 统一转换为 PNG/JPEG。`auto` 规则：有透明通道、SVG/ICO、截图/文字/线条图输出 PNG；照片类（TIFF/BMP/HEIC/AVIF/JP2）输出 JPEG；无法判断时回退 PNG。
-  - 三个出口统一走同一实现：[`wb_proxy.py`](../wb_proxy.py) 的 `_payload_or_error`（JSON Base64 字段）、`_payload_or_error_for_media`（multipart 编辑上传）与 `build_upstream_body`（国际版/国内版兜底），以及 [`wb_codearts.py`](../wb_codearts.py) 的 `build_chat_body`（CodeArts shim）。只改图片字节与 MIME，不动身份头、字段顺序与业务参数。
-  - 转换失败返回 `415 unsupported_image_conversion: 原格式 -> 目标格式 失败原因`，不静默透传；超过 32MB / 40MP 或超时（20s，并发 2）拒绝转换，防解压炸弹。
-  - [`wb_settings.py`](../wb_settings.py) 新增 `image_format_policy()` / `set_image_format_policy()`，暴露到 `GET /settings` 与 `POST /settings/save`。
-  - [`dashboard.html`](../dashboard.html) 媒体页新增「图片兼容」子页（转换策略下拉 + 保存），中/英/正体中文三语词典同步。
-  - 测试：[`tests/_test_image_format.py`](../tests/_test_image_format.py)（策略解析、各格式转换、限额、失败路径、原格式透传）、[`tests/_test_codearts_bmp_image.py`](../tests/_test_codearts_bmp_image.py)（CodeArts BMP→PNG 与请求体集成）。
-- **CodeArts 上游 5xx 如实透传 + 一次退避重试**：新增 `wb_codearts.CodeArtsServerError` 区分“后端临时超时/过载（如 504 Backend timeout）”与账号问题；`open_chat` 对 5xx 仅做 1 次退避重试且不打账号冷却；`wb_proxy.upstream_failure_response` 把 504 原样透传（不再压成 502）并记录 `account_uid`（[`tests/_test_codearts_5xx_status.py`](../tests/_test_codearts_5xx_status.py)）。
+- **跨出口模型翻译、回退门禁、统计缓存与网关识别修复（[PR #83](https://github.com/niyouqianma/workbuddy2api-hub/pull/83)，感谢 [@DWDN](https://github.com/DWDN)）**：
+  - 新增 `wb_settings.resolve_exit_model()` 与 [`wb_realm_fallback.py`](../wb_realm_fallback.py) 内存目录门禁（不于请求线程联网）：CodeArts 带 `-1017` 等后缀的模型 id 回退/切出口时通过「互备模型表」准确翻译，无明确映射的同名模型先验证目标出口目录。透传 API Key `allowed_accounts` 至每条开流分支；显式 `realm_fallback_chain` 与旧 `intl→cn` 隔离去重。
+  - [`wb_proxy.py`](../wb_proxy.py) 保持上游 400/422 返回 HTTP 4xx 并附带原文、池空仍返 503，其余异常返 502；统一 `_stats_settings()` 快照签名，修改 `stats_model_aliases` 或 `codearts_pricing_estimate` 后无需重启即可刷新聚合与 ETag（[`tests/_test_exit_model_translation.py`](../tests/_test_exit_model_translation.py)）。
+  - 新增 [`wb_gateway_runtime.py`](../wb_gateway_runtime.py) 与 `_GATEWAY_MODULE_READY` 标记统一运行时网关识别；[`dashboard.html`](../dashboard.html) 设置页新增「互备模型表」「跨出口回退与互备」「请求统计归并与 CodeArts 估价」配置入口，用量页新增显式出口筛选（[`tests/_test_exit_settings_ui.js`](../tests/_test_exit_settings_ui.js)）。
+- **视觉接口图片格式兼容转换（[PR #84](https://github.com/niyouqianma/workbuddy2api-hub/pull/84)，感谢 [@Charlesmingquan](https://github.com/Charlesmingquan)，`image_format_policy` 默认 `auto`）**：
+  - 新增 [`wb_image_format.py`](../wb_image_format.py)：基于 MIME + 文件魔数将 TIFF / SVG / AVIF / HEIC / HEIF / BMP / JP2 / ICO / TGA 转为 PNG / JPEG（BMP 纯 Python 转换，其余调用 ImageMagick/ffmpeg，含 32MB / 40MP / 超时防炸弹上限），失败返回 `415`；覆盖国际版、国内版（JSON / multipart）与 CodeArts 三出口，[`dashboard.html`](../dashboard.html) 媒体页新增「图片兼容」设置面板（[`tests/_test_image_format.py`](../tests/_test_image_format.py)、[`tests/_test_codearts_bmp_image.py`](../tests/_test_codearts_bmp_image.py)）。
+  - 合入时将 [`wb_codearts.py`](../wb_codearts.py) `_normalize_bmp_images()` 接入 `wb_gateway_runtime.resolve_accounts_dir()`，使未设置 `ACCOUNTS_DIR` 环境变量时也能读取配置策略。
+- **CodeArts 上游 5xx 如实透传 + 一次退避重试（[PR #85](https://github.com/niyouqianma/workbuddy2api-hub/pull/85)，感谢 [@Charlesmingquan](https://github.com/Charlesmingquan)）**：
+  - 新增 `wb_codearts.CodeArtsServerError`，`open_chat()` 对上游 5xx（如 504 Backend timeout）仅做 1 次退避重试且不打账号冷却；[`wb_proxy.py`](../wb_proxy.py) `upstream_failure_response()` 与 PR #83 集成同时保留 4xx 透传与 5xx 原样透传并记录 `account_uid`（[`tests/_test_codearts_5xx_status.py`](../tests/_test_codearts_5xx_status.py)）。
+- **余额保护冷却豁免 `0.00x` 免费模型（[PR #86](https://github.com/niyouqianma/workbuddy2api-hub/pull/86)，感谢 [@Gaykerwan](https://github.com/Gaykerwan)）**：
+  - 账号触发 `429 / code: 14018` 或 `402` 进入 `balance_until` 余额保护停泊至 04:00 后，[`wb_accounts.py`](../wb_accounts.py) 与 [`wb_proxy.py`](../wb_proxy.py) 允许 `0.00x` 免费模型继续接单；若伪免费模型在 0 积分号仍返回 `14018`，则仅对该模型冷却至 04:00（[`tests/_test_free_model_reserve.py`](../tests/_test_free_model_reserve.py)）。
+- **CodeArts 上下文窗口与 9.5 MiB 图片总量双重护栏（[PR #87](https://github.com/niyouqianma/workbuddy2api-hub/pull/87)，感谢 [@baimocn](https://github.com/baimocn)）**：
+  - [`wb_codearts.py`](../wb_codearts.py) 新增 `_fit_context_window()`（含冷启动兜底 `_CONTEXT_FALLBACKS` 与按需压缩输出预留）与 `_check_image_budget()`（单请求 base64 图片总量超 9.5 MiB 提前返回明确 400 提示），提前拦住含糊的上游 400（[`tests/_test_codearts_context_window.py`](../tests/_test_codearts_context_window.py)）。
+- **CodeArts 流中 `param is invalid` 改为可重试 `429`（[PR #88](https://github.com/niyouqianma/workbuddy2api-hub/pull/88)，感谢 [@baimocn](https://github.com/baimocn)）**：
+  - [`wb_codearts.py`](../wb_codearts.py) `_raise_embedded(..., in_stream=True)` 在流启动后收到上游拒绝时抛出 `HTTP 429 UPSTREAM_STREAM_REJECTED`（触发退避重试 + 软冷却），首包仍保持 `400`（[`tests/_test_codearts_stream_rejection.py`](../tests/_test_codearts_stream_rejection.py)）。
+- **外部启动封装 `__main__` 别名守卫（[#82](https://github.com/niyouqianma/workbuddy2api-hub/issues/82)）**：
+  - [`wb_proxy.py`](../wb_proxy.py) 顶部注册 `sys.modules["wb_proxy"]` 时补充 `getattr(_main_mod, "__dict__", None) is globals()` 守卫，防止外部普通 `dict` `exec` 启动封装将 `wb_proxy` 别名错指到启动器模块。
+- **全量测试**：**365 个套件：277 个 Python + 88 个 JS，365 passed, 0 failed, 0 skipped**。
 
 ## v2.4.4
 
