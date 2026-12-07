@@ -2284,7 +2284,13 @@ def upstream_failure_response(handler, model, exc, t_start, key_id=None):
             400, "upstream rejected the request: %s%s"
             % (message, (" - " + detail.strip()) if detail.strip() else ""),
             "invalid_request_error")
-    status = 503 if message.startswith("no usable account") else 502
+    if message.startswith("no usable account"):
+        status = 503
+    else:
+        # 上游 5xx（如 CodeArts 504 Backend timeout）如实透传对应状态码，
+        # 不再一律压成 502——否则客户端把「后端超时」误当网关故障。
+        passthrough = getattr(exc, "http_status", None)
+        status = passthrough if isinstance(passthrough, int) and 500 <= passthrough <= 599 else 502
     record_error(model, status, message,
                  elapsed_ms=int((time.time() - t_start) * 1000),
                  account=getattr(exc, "account_uid", None),
@@ -2292,7 +2298,9 @@ def upstream_failure_response(handler, model, exc, t_start, key_id=None):
     if status == 503:
         return handler._error(503, message +
                               " - add or enable one at the dashboard (/)")
-    return handler._error(502, "upstream unreachable: %s" % exc)
+    if status == 504:
+        return handler._error(504, "upstream timeout: %s" % exc)
+    return handler._error(status, "upstream unreachable: %s" % exc)
 
 
 def record_error(model, status, message, elapsed_ms=None, account=None,

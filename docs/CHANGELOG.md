@@ -6,8 +6,8 @@
   - 转换失败返回 `415 unsupported_image_conversion: 原格式 -> 目标格式 失败原因`，不静默透传；超过 32MB / 40MP 或超时（20s，并发 2）拒绝转换，防解压炸弹。
   - [`wb_settings.py`](../wb_settings.py) 新增 `image_format_policy()` / `set_image_format_policy()`，暴露到 `GET /settings` 与 `POST /settings/save`。
   - [`dashboard.html`](../dashboard.html) 媒体页新增「图片兼容」子页（转换策略下拉 + 保存），中/英/正体中文三语词典同步。
-  - 测试：[`tests/_test_image_format.py`](../tests/_test_image_format.py)（策略解析、各格式转换、限额、失败路径、原格式透传）、[`tests/_test_codearts_bmp_image.py`](../tests/_test_codearts_bmp_image.py)（CodeArts BMP→PNG 与请求体集成）。README 套件数 358 → 360。
-- **全量测试**：**360 个套件：273 个 Python + 87 个 JS，360 passed, 0 failed, 0 skipped**。
+  - 测试：[`tests/_test_image_format.py`](../tests/_test_image_format.py)（策略解析、各格式转换、限额、失败路径、原格式透传）、[`tests/_test_codearts_bmp_image.py`](../tests/_test_codearts_bmp_image.py)（CodeArts BMP→PNG 与请求体集成）。
+- **CodeArts 上游 5xx 如实透传 + 一次退避重试**：新增 `wb_codearts.CodeArtsServerError` 区分“后端临时超时/过载（如 504 Backend timeout）”与账号问题；`open_chat` 对 5xx 仅做 1 次退避重试且不打账号冷却；`wb_proxy.upstream_failure_response` 把 504 原样透传（不再压成 502）并记录 `account_uid`（[`tests/_test_codearts_5xx_status.py`](../tests/_test_codearts_5xx_status.py)）。
 
 ## v2.4.4
 
