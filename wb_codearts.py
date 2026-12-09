@@ -22,6 +22,7 @@ import http.client
 import io
 import json
 import os
+import random
 import re
 import secrets
 import socket
@@ -3840,13 +3841,21 @@ def drop_missing_bindings(accounts_dir, slots):
 def keepalive(config):
     pool = pool_for(config["accounts_dir"])
     refreshed = 0
-    for acct in list(pool.accounts):
-        if acct.disabled:
-            continue
+    candidates = [
+        acct for acct in list(pool.accounts)
+        if not acct.disabled and (acct.expiring_soon() or acct.expired())
+    ]
+    random.shuffle(candidates)
+    attempted = 0
+    for acct in candidates:
+        if attempted > 0:
+            delay = wb_settings.sample_checkin_delay(config["accounts_dir"])
+            if delay > 0:
+                time.sleep(delay)
+        attempted += 1
         try:
-            if acct.expiring_soon() or acct.expired():
-                _ensure_token(acct)
-                refreshed += 1
+            _ensure_token(acct)
+            refreshed += 1
         except CodeArtsError:
             pass
     return {"ok": True, "refreshed": refreshed,
@@ -3986,9 +3995,22 @@ def _checkin(config, uid=""):
         _ensure_token(acct)
         return checkin_account(acct)
     results = []
+    pending = []
+    now = time.time()
     for acct in list(pool.accounts):
         if acct.disabled:
             continue
+        if acct.checked_in_today(now):
+            results.append({"uid": acct.uid, "ok": True, "already": True,
+                            "credits": 0, "message": "今日已签到（已跳过）"})
+        else:
+            pending.append(acct)
+    random.shuffle(pending)
+    for idx, acct in enumerate(pending):
+        if idx > 0:
+            delay = wb_settings.sample_checkin_delay(config["accounts_dir"])
+            if delay > 0:
+                time.sleep(delay)
         try:
             _ensure_token(acct)
             results.append({"uid": acct.uid, **checkin_account(acct)})

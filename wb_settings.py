@@ -3592,6 +3592,106 @@ def complete_cn_rewards(accounts_dir, date, tasks, pending):
         save(accounts_dir, data)
 
 
+CHECKIN_DELAY_MIN_KEY = "checkin_delay_min"
+CHECKIN_DELAY_MAX_KEY = "checkin_delay_max"
+CHECKIN_JITTER_MINUTES_KEY = "checkin_jitter_minutes"
+CHECKIN_DELAY_MIN_DEFAULT = 3.0
+CHECKIN_DELAY_MAX_DEFAULT = 8.0
+CHECKIN_DELAY_MIN_CAP = 300.0
+CHECKIN_DELAY_MAX_CAP = 600.0
+CHECKIN_JITTER_MAX = 59
+
+
+def _parse_delay_float(raw, cap):
+    if isinstance(raw, bool):
+        return None
+    try:
+        val = float(raw)
+    except (TypeError, ValueError):
+        return None
+    if val != val or abs(val) == float("inf") or val < 0.0 or val > cap:
+        return None
+    return round(val, 2)
+
+
+def checkin_delay_range(accounts_dir):
+    """账号间批量/定时签到随机延时区间（秒），默认 (3.0, 8.0)；0 = 不延时。"""
+    data = load(accounts_dir)
+    lo = _parse_delay_float(data.get(CHECKIN_DELAY_MIN_KEY), CHECKIN_DELAY_MIN_CAP)
+    hi = _parse_delay_float(data.get(CHECKIN_DELAY_MAX_KEY), CHECKIN_DELAY_MAX_CAP)
+    if lo is None:
+        lo = CHECKIN_DELAY_MIN_DEFAULT
+    if hi is None:
+        hi = max(CHECKIN_DELAY_MAX_DEFAULT, lo)
+    if hi < lo:
+        hi = lo
+    return (lo, hi)
+
+
+def set_checkin_delay_range(accounts_dir, min_sec, max_sec):
+    lo = _parse_delay_float(min_sec, CHECKIN_DELAY_MIN_CAP)
+    if lo is None:
+        raise ValueError(
+            "checkin_delay_min must be a number between 0 and %g" % CHECKIN_DELAY_MIN_CAP)
+    hi = _parse_delay_float(max_sec, CHECKIN_DELAY_MAX_CAP)
+    if hi is None:
+        raise ValueError(
+            "checkin_delay_max must be a number between 0 and %g" % CHECKIN_DELAY_MAX_CAP)
+    if hi < lo:
+        raise ValueError("checkin_delay_max must be >= checkin_delay_min")
+    with _lock:
+        data = load(accounts_dir)
+        data[CHECKIN_DELAY_MIN_KEY] = lo
+        data[CHECKIN_DELAY_MAX_KEY] = hi
+        save(accounts_dir, data)
+    return (lo, hi)
+
+
+def sample_checkin_delay(accounts_dir):
+    lo, hi = checkin_delay_range(accounts_dir)
+    if hi <= 0.0:
+        return 0.0
+    if hi <= lo:
+        return lo
+    return random.uniform(lo, hi)
+
+
+def checkin_jitter_minutes(accounts_dir):
+    """整点排程错峰随机分钟窗口（0..59），默认 0 = 整点 0 分准时触发。"""
+    raw = load(accounts_dir).get(CHECKIN_JITTER_MINUTES_KEY)
+    if isinstance(raw, bool) or raw is None:
+        return 0
+    try:
+        val = int(raw)
+    except (TypeError, ValueError):
+        return 0
+    if isinstance(raw, float) and raw != float(val):
+        return 0
+    if val < 0 or val > CHECKIN_JITTER_MAX:
+        return 0
+    return val
+
+
+def set_checkin_jitter_minutes(accounts_dir, minutes):
+    if isinstance(minutes, bool):
+        raise ValueError("checkin_jitter_minutes must be an integer between 0 and %d" % CHECKIN_JITTER_MAX)
+    try:
+        val = int(minutes)
+    except (TypeError, ValueError):
+        raise ValueError("checkin_jitter_minutes must be an integer between 0 and %d" % CHECKIN_JITTER_MAX)
+    if isinstance(minutes, float) and minutes != float(val):
+        raise ValueError("checkin_jitter_minutes must be an integer between 0 and %d" % CHECKIN_JITTER_MAX)
+    if isinstance(minutes, str) and minutes.strip() != str(val):
+        raise ValueError("checkin_jitter_minutes must be an integer between 0 and %d" % CHECKIN_JITTER_MAX)
+    if val < 0 or val > CHECKIN_JITTER_MAX:
+        raise ValueError("checkin_jitter_minutes must be an integer between 0 and %d" % CHECKIN_JITTER_MAX)
+    with _lock:
+        data = load(accounts_dir)
+        data[CHECKIN_JITTER_MINUTES_KEY] = val
+        save(accounts_dir, data)
+    return val
+
+
 def _clean_models(value):
     """Normalize a candidate list: strings only, de-duplicated, order kept."""
     out = []

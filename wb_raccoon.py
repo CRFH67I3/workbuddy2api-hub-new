@@ -18,6 +18,7 @@ import hmac
 import io
 import json
 import os
+import random
 import re
 import secrets
 import socket
@@ -3471,9 +3472,22 @@ def _checkin(config, uid=""):
         invalidate_overview()
         return res
     results = []
+    pending = []
+    now = time.time()
     for acct in list(pool.accounts):
         if acct.disabled:
             continue
+        if acct.checked_in_today(now):
+            results.append({"uid": acct.uid, "ok": True, "status": "already",
+                            "message": "今日已签到（已跳过）"})
+        else:
+            pending.append(acct)
+    random.shuffle(pending)
+    for idx, acct in enumerate(pending):
+        if idx > 0:
+            delay = wb_settings.sample_checkin_delay(config["accounts_dir"])
+            if delay > 0:
+                time.sleep(delay)
         try:
             _ensure_token(acct, config)
             results.append({"uid": acct.uid, **checkin_account(acct, cfg=config)})
@@ -3698,9 +3712,22 @@ def keepalive(config):
     refreshed = 0
     errors = []
     skew = float(config.get("refresh_skew_seconds", REFRESH_SKEW))
-    for acct in list(pool.accounts):
-        if acct.disabled or not getattr(acct, "tasks_enabled", True):
-            continue
+    accounts = [
+        acct for acct in list(pool.accounts)
+        if not acct.disabled and getattr(acct, "tasks_enabled", True)
+    ]
+    random.shuffle(accounts)
+    attempted = 0
+    for acct in accounts:
+        needs_net = (not acct.session_capped()
+                     and acct.can_refresh()
+                     and acct.needs_refresh(skew))
+        if needs_net:
+            if attempted > 0:
+                delay = wb_settings.sample_checkin_delay(config["accounts_dir"])
+                if delay > 0:
+                    time.sleep(delay)
+            attempted += 1
         try:
             if _ensure_token(acct, config, force=False):
                 refreshed += 1

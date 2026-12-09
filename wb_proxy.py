@@ -13598,6 +13598,12 @@ def runtime_settings_view():
             wb_settings.daily_chat_prefer_flash(ACCOUNTS_DIR),
         "cn_rewards_random_enabled":
             wb_settings.cn_rewards_random_enabled(ACCOUNTS_DIR),
+        "checkin_delay_min":
+            wb_settings.checkin_delay_range(ACCOUNTS_DIR)[0],
+        "checkin_delay_max":
+            wb_settings.checkin_delay_range(ACCOUNTS_DIR)[1],
+        "checkin_jitter_minutes":
+            wb_settings.checkin_jitter_minutes(ACCOUNTS_DIR),
         "daily_chat_budget": wb_settings.daily_chat_budget(
             ACCOUNTS_DIR, default=wb_accounts.WEB_BUDGET_DEFAULT),
         "daily_chat_budget_default": wb_accounts.WEB_BUDGET_DEFAULT,
@@ -29492,6 +29498,23 @@ class Handler(BaseHTTPRequestHandler):
                     ACCOUNTS_DIR, payload["cn_rewards_random_enabled"])
             except ValueError as exc:
                 return self._error(400, str(exc), "invalid_request_error")
+        if "checkin_delay_min" in payload or "checkin_delay_max" in payload:
+            cur_min, cur_max = wb_settings.checkin_delay_range(ACCOUNTS_DIR)
+            raw_min = payload.get("checkin_delay_min", cur_min)
+            raw_max = payload.get("checkin_delay_max", cur_max)
+            try:
+                lo, hi = wb_settings.set_checkin_delay_range(
+                    ACCOUNTS_DIR, raw_min, raw_max)
+            except ValueError as exc:
+                return self._error(400, str(exc), "invalid_request_error")
+            reply["checkin_delay_min"] = lo
+            reply["checkin_delay_max"] = hi
+        if "checkin_jitter_minutes" in payload:
+            try:
+                reply["checkin_jitter_minutes"] = wb_settings.set_checkin_jitter_minutes(
+                    ACCOUNTS_DIR, payload["checkin_jitter_minutes"])
+            except ValueError as exc:
+                return self._error(400, str(exc), "invalid_request_error")
         if "daily_chat_prefer_flash" in payload:
             raw = payload.get("daily_chat_prefer_flash")
             if not isinstance(raw, bool):
@@ -31458,14 +31481,38 @@ class Handler(BaseHTTPRequestHandler):
                          and not a.uses_enterprise_billing()])
         targets = [a for a in targets if a is not None]
         results = []
-        for account in targets:
-            if account is None:
-                continue
-            res = account.checkin(trigger="manual")
-            nick = account.nickname or account.uid[:8]
-            add_log_entry(f"[任务福利] 账号 [{nick}] 每日签到: {res.get('msg') if res.get('ok') else res.get('error')}",
-                          level="INFO" if res.get("ok") else "WARN", tag="tasks")
-            results.append({"uid": account.uid, "nickname": account.nickname, **res})
+        if uid:
+            for account in targets:
+                res = account.checkin(trigger="manual")
+                nick = account.nickname or account.uid[:8]
+                add_log_entry(f"[任务福利] 账号 [{nick}] 每日签到: {res.get('msg') if res.get('ok') else res.get('error')}",
+                              level="INFO" if res.get("ok") else "WARN", tag="tasks")
+                results.append({"uid": account.uid, "nickname": account.nickname, **res})
+        else:
+            force_all = payload.get("force") is True
+            pending = []
+            for account in targets:
+                if not force_all and not account.can_checkin():
+                    results.append({
+                        "uid": account.uid,
+                        "nickname": account.nickname,
+                        "ok": True,
+                        "state": "already",
+                        "msg": "今天已签到（已跳过）",
+                    })
+                else:
+                    pending.append(account)
+            random.shuffle(pending)
+            for idx, account in enumerate(pending):
+                if idx > 0:
+                    delay = wb_settings.sample_checkin_delay(ACCOUNTS_DIR)
+                    if delay > 0:
+                        time.sleep(delay)
+                res = account.checkin(trigger="manual")
+                nick = account.nickname or account.uid[:8]
+                add_log_entry(f"[任务福利] 账号 [{nick}] 每日签到: {res.get('msg') if res.get('ok') else res.get('error')}",
+                              level="INFO" if res.get("ok") else "WARN", tag="tasks")
+                results.append({"uid": account.uid, "nickname": account.nickname, **res})
         return self._json_panel(200, {"results": results, "accounts": account_views()})
 
     def _route_accounts_daily_chat(self, payload):
