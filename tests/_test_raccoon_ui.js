@@ -14,8 +14,10 @@ const script = dashboardScript();
 assert.ok(/\.realm-badge-raccoon\{/.test(html), '缺少 .realm-badge-raccoon 样式');
 assert.ok(/id="tabRaccoon"[^>]*onclick="switchViewRealm\('raccoon'\)"/.test(html),
   '网关页缺少小浣熊出口卡片');
-assert.ok(/id="accountsRealmRaccoon"[^>]*onclick="switchViewRealm\('raccoon'\)"/.test(html),
-  '账号页缺少小浣熊视图按钮');
+const viewMenuAt = html.indexOf('id="headerViewMenu"');
+const viewMenuEnd = html.indexOf('</div>', viewMenuAt);
+assert.ok(viewMenuAt > 0 && html.slice(viewMenuAt, viewMenuEnd).includes('data-realm="raccoon"'),
+  '顶栏视图下拉缺少小浣熊选项');
 assert.ok(/id="nextGatewayRealmRaccoon"[^>]*onclick="switchViewRealm\('raccoon'\)"/.test(html),
   '新壳网关页缺少小浣熊视图按钮');
 assert.ok(html.includes('id="raccoonSummary"'), '缺少小浣熊统计条');
