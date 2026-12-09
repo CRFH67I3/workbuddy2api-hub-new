@@ -3388,6 +3388,9 @@ if(!window.__NEXT_UI__ && defaultConsoleLayout) {
     '思考': 'Reasoning',
     '思考 Token：DeepSeek/R1 等推理模型的思考量': 'Reasoning tokens: how much reasoning models such as DeepSeek/R1 think',
     '思考档位': 'Reasoning levels',
+    '跟随客户端': 'Follow client',
+    '关闭思考 (none)': 'Disable reasoning (none)',
+    '强制覆盖': 'Override client',
     '总 Token': 'Total tokens',
     '总 Token 占比进度条': 'Total-token share bar',
     '总 token': 'Total tokens',
@@ -4348,6 +4351,10 @@ if(!window.__NEXT_UI__ && defaultConsoleLayout) {
     '猫猫正在旅行途中，请稍后再来查看！': 'The cat is still travelling; check again later!'
   };
   var HANT_PHRASES = {
+    "思考档位": "思考檔位",
+    "跟随客户端": "跟隨用戶端",
+    "关闭思考 (none)": "關閉思考 (none)",
+    "强制覆盖": "強制覆寫",
       "积分总额度 (0 = 不限)": "積分總額度 (0 = 不限)",
       "按「剩余额度」填：勾上后上面的数字是还能用多少，保存时自动换算成总量。": "按「剩餘額度」填：勾上後上面的數字是還能用多少，儲存時自動換算成總量。",
     "查看版本": "檢視版本",
@@ -15224,6 +15231,63 @@ function toggleCatalogModelDetails(btn){
   btn.setAttribute('aria-expanded', String(expanded));
 }
 
+const modelEffortSaves = new Set();
+
+function renderModelReasoningControl(model){
+  const levels = [...new Set((model.reasoning_efforts || [])
+    .map(level => String(level).trim().toLowerCase())
+    .filter(level => level && level !== 'none'))];
+  const canDisable = model.reasoning_can_disable === true;
+  if(model.reasoning_fixed_effort || (levels.length <= 1 && !canDisable)) return '';
+  const id = String(model.id).trim().toLowerCase();
+  const rules = window.MODEL_REASONING_EFFORTS || {};
+  const rule = Object.prototype.hasOwnProperty.call(rules, id) ? rules[id] : null;
+  const value = rule ? rule.effort : '';
+  const disabled = modelEffortSaves.has(id) ? ' disabled' : '';
+  const options = [['', '跟随客户端'], ...levels.map(level => [level, level])];
+  if(canDisable) options.push(['none', '关闭思考 (none)']);
+  const selected = options.some(([level]) => level === value);
+  return '<div data-model-effort-id="' + esc(id) + '" style="display:flex;flex-wrap:wrap;align-items:center;gap:4px;margin-top:4px">'
+    + '<select aria-label="思考档位" style="max-width:100%;font-size:12px" onchange="saveModelReasoningControl(this)"' + disabled + '>'
+    + (selected ? '' : '<option disabled selected>' + esc(value) + '</option>')
+    + options.map(([level, label]) => '<option value="' + esc(level) + '"'
+      + (level === value ? ' selected' : '') + '>' + esc(label) + '</option>').join('')
+    + '</select>'
+    + (value ? '<label style="font-size:11px;white-space:nowrap"><input type="checkbox"'
+      + (rule.override === true ? ' checked' : '') + disabled
+      + ' onchange="saveModelReasoningControl(this)">强制覆盖</label>' : '')
+    + '</div>';
+}
+
+async function saveModelReasoningControl(control){
+  const row = control.closest('[data-model-effort-id]');
+  const id = row.dataset.modelEffortId;
+  if(modelEffortSaves.has(id)) return;
+  const effort = row.querySelector('select').value;
+  const checkbox = row.querySelector('input[type="checkbox"]');
+  const override = !!(effort && checkbox && checkbox.checked);
+  modelEffortSaves.add(id);
+  control.disabled = true;
+  try {
+    const saved = await postJSON('/settings/save', {
+      model_reasoning_efforts: {[id]: {effort, override}}
+    });
+    const rules = {...window.MODEL_REASONING_EFFORTS};
+    const canonical = saved.model_reasoning_efforts || {};
+    if(Object.prototype.hasOwnProperty.call(canonical, id)){
+      window.MODEL_REASONING_EFFORTS = {...rules, [id]: canonical[id]};
+    } else {
+      delete rules[id];
+      window.MODEL_REASONING_EFFORTS = rules;
+    }
+  } catch(e) {
+    toast('保存失败: ' + e.message, 'bad');
+  } finally {
+    modelEffortSaves.delete(id);
+    renderAvailableModels();
+  }
+}
+
 function renderAvailableModels(){
   const tb = document.querySelector('#modelsTable tbody');
   if(!tb) return;
@@ -15369,6 +15433,7 @@ function renderAvailableModels(){
     if(effortNotes.length){
       effort += '<div style="font-size:11px;color:var(--dim);margin-top:2px">' + effortNotes.join(' · ') + '</div>';
     }
+    effort += renderModelReasoningControl(m);
 
     // 6. 名称（默认模型带星标；描述挂在名称的悬浮提示上）
     const nm = String(m.name || '').trim();
@@ -23025,6 +23090,7 @@ async function loadSettings(showToast, opts){
       const anthropicMsg = data.enable_anthropic_messages === true;
       const modelAliases = data.model_aliases && typeof data.model_aliases === 'object' ? data.model_aliases : {};
       window.MODEL_ALIASES = modelAliases;
+      window.MODEL_REASONING_EFFORTS = data.model_reasoning_efforts || {};
       const modelAliasesEnabled = data.model_aliases_enabled === true;
       window.MODEL_ALIASES_ENABLED = modelAliasesEnabled;
       const modelAliasesEnabledInput = document.getElementById('setModelAliasesEnabled');

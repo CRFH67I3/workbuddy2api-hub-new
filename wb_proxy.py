@@ -13558,6 +13558,7 @@ def runtime_settings_view():
         "codearts_pricing_estimate": wb_settings.codearts_pricing_estimate_enabled(ACCOUNTS_DIR),
         "raccoon_pricing_estimate": wb_settings.raccoon_pricing_estimate_enabled(ACCOUNTS_DIR),
         "stats_model_aliases": wb_settings.stats_model_aliases(ACCOUNTS_DIR),
+        "model_reasoning_efforts": wb_settings.model_reasoning_efforts(ACCOUNTS_DIR),
         # 客户端直连用的两张表：claude-* 前缀映射、推理档位别名。返回生效值
         # （环境变量与内置默认已合并），面板只需展示与覆盖。
         "claude_aliases": wb_settings.effective_claude_aliases(ACCOUNTS_DIR),
@@ -17921,8 +17922,18 @@ def build_upstream_body(payload):
     # sub-bridge) never pass the request handler, so the normalisation happens
     # here as well; it is idempotent, so an already-rewritten request is a no-op.
     payload = dict(payload)
+    configured_effort = wb_settings.apply_model_reasoning_effort(
+        payload, model, accounts_dir=ACCOUNTS_DIR)
     _normalize_effort_in_body(payload, model)
     payload = map_reasoning_effort(payload, model)
+    if configured_effort == "none":
+        reasoning = model_reasoning_meta(model) or {}
+        if reasoning.get("canDisableThinking") is False:
+            fallback = _fallback_effort(reasoning)
+            if fallback:
+                payload["reasoning_effort"] = fallback
+                payload.pop("thinking", None)
+        ensure_explicit_effort(payload, model)
     # Resolve the effective thinking state before the backfill below: while
     # thinking is on, the upstream requires reasoning_content on every
     # assistant message, whether or not the client kept a reasoning trace.
@@ -17942,9 +17953,10 @@ def build_upstream_body(payload):
     # one the upstream sees, with the client's fingerprint-y system text gone.
     messages = apply_prompt_mode(messages)
     messages = sanitize_messages(messages)
-    messages = backfill_reasoning_content(
-        messages, model, thinking_enabled=thinking_enabled
-    )
+    if configured_effort != "none" or effort != "none":
+        messages = backfill_reasoning_content(
+            messages, model, thinking_enabled=thinking_enabled
+        )
     if not messages or (messages[0].get("role") != "system"):
         messages = [{"role": "system", "content": SYSTEM_PROMPT}] + messages
     body = dict(payload)
@@ -22492,6 +22504,9 @@ def responses_to_chat(payload, compaction=False):
         effort = payload.get("reasoning_effort")
     if effort:
         chat["reasoning_effort"] = effort
+    elif wb_settings.has_explicit_reasoning(payload) or (
+            isinstance(reasoning, dict) and "effort" in reasoning):
+        chat["_explicit_reasoning"] = True
     # 合并顶层 tools 和 input 列表中的 additional_tools 条目（新版 Codex Desktop 0.162+ 特征）
     raw_tools = []
     if isinstance(payload.get("tools"), list):
@@ -22916,6 +22931,8 @@ def messages_to_chat(payload):
     effort = anthropic_effort_from_messages(payload)
     if effort:
         chat["reasoning_effort"] = effort
+    elif wb_settings.has_explicit_reasoning(payload):
+        chat["_explicit_reasoning"] = True
     messages = []
     system = _anthropic_system_text(payload.get("system"))
     if skipped:
@@ -29295,6 +29312,12 @@ class Handler(BaseHTTPRequestHandler):
                                    "invalid_request_error")
             reply["raccoon_pricing_estimate"] = \
                 wb_settings.set_raccoon_pricing_estimate_enabled(ACCOUNTS_DIR, raw)
+        if "model_reasoning_efforts" in payload:
+            try:
+                reply["model_reasoning_efforts"] = wb_settings.set_model_reasoning_efforts(
+                    ACCOUNTS_DIR, payload["model_reasoning_efforts"])
+            except ValueError as exc:
+                return self._error(400, str(exc), "invalid_request_error")
         if "stats_model_aliases" in payload:
             raw = payload.get("stats_model_aliases")
             if not isinstance(raw, dict):

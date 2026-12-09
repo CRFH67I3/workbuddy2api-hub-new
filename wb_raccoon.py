@@ -2468,6 +2468,7 @@ def refresh_models(config):
 # ---------------------------------------------------------------------------
 
 def build_chat_body(payload, config=None):
+    import wb_gateway_runtime
     cfg = config or DEFAULTS
     body = dict(payload or {})
     turn_title = str(body.pop("title", "") or "").strip()
@@ -2476,6 +2477,15 @@ def build_chat_body(payload, config=None):
     body["stream"] = True
     if not str(body.get("model") or "").strip():
         body["model"] = DEFAULT_MODEL
+    accounts_dir = (
+        (cfg.get("accounts_dir") if isinstance(cfg, dict) else None)
+        or wb_gateway_runtime.resolve_accounts_dir()
+    )
+    wb_settings.apply_model_reasoning_effort(
+        body, body["model"], accounts_dir=accounts_dir
+    )
+    for _marker in [k for k in body if str(k).startswith("_")]:
+        body.pop(_marker, None)
     floor = int(cfg.get("min_output_tokens", 2048))
     if floor > 0:
         for key in ("max_tokens", "max_completion_tokens", "max_output_tokens"):

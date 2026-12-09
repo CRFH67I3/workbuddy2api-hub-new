@@ -75,6 +75,9 @@ PRICING_ENABLED_KEY = "pricing_enabled"
 CODEARTS_PRICING_ESTIMATE_KEY = "codearts_pricing_estimate"
 RACCOON_PRICING_ESTIMATE_KEY = "raccoon_pricing_estimate"
 STATS_MODEL_ALIASES_KEY = "stats_model_aliases"
+MODEL_REASONING_EFFORTS_KEY = "model_reasoning_efforts"
+MODEL_REASONING_LEVELS = frozenset(("none", "minimal", "low", "medium",
+                                   "high", "xhigh", "max"))
 REALM_FALLBACK_CHAIN_KEY = "realm_fallback_chain"
 REALM_FALLBACK_KEY_REALM = "realm_fallback_key_realm"
 # Whether the panel's account section is collapsed. Missing, or anything that is
@@ -2126,6 +2129,86 @@ def set_codearts_pricing_estimate_enabled(accounts_dir, enabled):
         data[CODEARTS_PRICING_ESTIMATE_KEY] = enabled
         save(accounts_dir, data)
     return enabled
+
+
+def _clean_model_reasoning_rule(model, rule):
+    if not isinstance(model, str) or not model.strip():
+        raise ValueError("model_reasoning_efforts keys must be nonempty model IDs")
+    if not isinstance(rule, dict) or set(rule) - {"effort", "override"}:
+        raise ValueError("model reasoning rules must contain effort and optional override")
+    effort = rule.get("effort")
+    override = rule.get("override", False)
+    if not isinstance(effort, str) or not isinstance(override, bool):
+        raise ValueError("model reasoning effort must be a string and override a boolean")
+    effort = effort.strip().lower()
+    if effort and effort not in MODEL_REASONING_LEVELS:
+        raise ValueError("unsupported model reasoning effort: " + effort)
+    return model.strip().lower(), {"effort": effort, "override": override}
+
+
+def model_reasoning_efforts(accounts_dir):
+    """Read usable model rules, ignoring malformed entries in hand-edited settings."""
+    raw = load(accounts_dir).get(MODEL_REASONING_EFFORTS_KEY)
+    rules = {}
+    if isinstance(raw, dict):
+        for model, rule in raw.items():
+            try:
+                model, rule = _clean_model_reasoning_rule(model, rule)
+            except ValueError:
+                continue
+            if rule["effort"]:
+                rules[model] = rule
+    return rules
+
+
+def set_model_reasoning_efforts(accounts_dir, raw):
+    """Atomically merge a patch, deleting entries whose effort is empty."""
+    if not isinstance(raw, dict):
+        raise ValueError("model_reasoning_efforts must be an object")
+    patch = {}
+    for model, rule in raw.items():
+        model, rule = _clean_model_reasoning_rule(model, rule)
+        if model in patch:
+            raise ValueError("duplicate model reasoning rule: " + model)
+        patch[model] = rule
+    with _lock:
+        data = load(accounts_dir)
+        rules = model_reasoning_efforts(accounts_dir)
+        for model, rule in patch.items():
+            if rule["effort"]:
+                rules[model] = rule
+            else:
+                rules.pop(model, None)
+        data[MODEL_REASONING_EFFORTS_KEY] = rules
+        save(accounts_dir, data)
+    return rules
+
+
+def has_explicit_reasoning(payload):
+    thinking = payload.get("thinking")
+    return (any(key in payload for key in
+                ("reasoning_effort", "reasoningEffort", "enable_thinking"))
+            or (isinstance(thinking, dict) and "type" in thinking))
+
+
+def apply_model_reasoning_effort(payload, model, *, accounts_dir):
+    """Return the applied rule's effort, or None if the payload was untouched."""
+    if not accounts_dir or not model:
+        return None
+    rule = model_reasoning_efforts(accounts_dir).get(str(model).strip().lower())
+    if not rule:
+        return None
+    if not rule["override"] and (
+            has_explicit_reasoning(payload) or payload.get("_explicit_reasoning")):
+        return None
+    effort = rule["effort"]
+    if rule["override"]:
+        for key in ("reasoningEffort", "thinking", "enable_thinking"):
+            payload.pop(key, None)
+    payload["reasoning_effort"] = effort
+    if effort == "none":
+        payload["thinking"] = {"type": "disabled"}
+    return effort
 
 
 def raccoon_pricing_estimate_enabled(accounts_dir, *, settings=None):
