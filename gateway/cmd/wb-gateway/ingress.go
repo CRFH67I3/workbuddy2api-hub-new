@@ -25,6 +25,7 @@ type gateway struct {
 	queued, queueLimit                            int
 	wait                                          time.Duration
 	upstream                                      *http.Transport
+	accountPools                                  *accountTransportPool
 	mode                                          string
 	pending                                       int
 	attempts, unacked                             uint64
@@ -116,6 +117,7 @@ func newGateway(b bootstrap) *gateway {
 	g.metrics.transport = make(map[string]uint64)
 	g.mode = "native"
 	g.upstream = newUpstreamTransport()
+	g.accountPools = newAccountTransportPool(accountTransportPoolMax)
 	if g.grace == 0 {
 		g.grace = 30 * time.Second
 	}
@@ -229,10 +231,11 @@ func (g *gateway) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			r = r.Clone(context.WithValue(r.Context(), pinnedAccount{}, uid))
 			r.URL.Path = "/" + suffix
 		}
-		if g.deep.standalone && route(r.URL.Path) != "other" {
+		isDiscovery := r.URL.Path == "/v1/models" || r.URL.Path == "/models" || r.URL.Path == "/codex/models" || strings.HasPrefix(r.URL.Path, "/v1beta/models/")
+		if (g.deep.standalone || g.deep.resident) && (route(r.URL.Path) != "other" || isDiscovery) {
 			w.Header().Set("Access-Control-Allow-Origin", "*")
-			w.Header().Set("Access-Control-Allow-Methods", "POST, OPTIONS")
-			w.Header().Set("Access-Control-Allow-Headers", "Authorization, Content-Type, X-API-Key, Anthropic-Version, Anthropic-Beta, X-Realm, X-Session-ID")
+			w.Header().Set("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
+			w.Header().Set("Access-Control-Allow-Headers", "Authorization, Content-Type, X-API-Key, Api-Key, X-Auth-Token, X-Goog-Api-Key, Anthropic-Version, Anthropic-Beta, X-Realm, X-Session-ID")
 			if r.Method == "OPTIONS" {
 				w.WriteHeader(http.StatusNoContent)
 				return

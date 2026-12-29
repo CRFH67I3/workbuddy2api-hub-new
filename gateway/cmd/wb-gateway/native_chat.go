@@ -20,8 +20,9 @@ import (
 type nativeResult struct {
 	Usage map[string]any
 	// Release only after finish has committed.
-	Final       []byte
-	ContentType string
+	Final             []byte
+	ContentType       string
+	TruncatedToolCall string
 }
 
 func translateNative(plan nativePlan, src io.Reader, emit func([]byte) error) (nativeResult, error) {
@@ -304,8 +305,18 @@ func cleanChatDelta(delta map[string]any) {
 	if fc := chatMap(delta["function_call"]); chatString(fc["name"]) == "" && chatString(fc["arguments"]) == "" {
 		delete(delta, "function_call")
 	}
-	if len(chatList(delta["tool_calls"])) == 0 {
+	if calls := chatList(delta["tool_calls"]); len(calls) == 0 {
 		delete(delta, "tool_calls")
+	} else {
+		for _, item := range calls {
+			if tc := chatMap(item); tc != nil {
+				if fn := chatMap(tc["function"]); fn != nil {
+					if name, ok := fn["name"].(string); ok && name == "" {
+						delete(fn, "name")
+					}
+				}
+			}
+		}
 	}
 	for _, key := range []string{"extra_fields", "refusal", "reasoning_content"} {
 		switch val := delta[key].(type) {
@@ -538,7 +549,9 @@ func streamNativeChat(model string, include bool, src io.Reader, emit func([]byt
 	}
 	var estimate chatTokenEstimate
 	var finish string
+	var tcTracker streamToolCallTracker
 	usage, err := readChatSSERedacted(src, rs, func(chunk map[string]any) error {
+		tcTracker.observe(chunk)
 		delete(chunk, "usage")
 		chunk["id"], chunk["model"] = id, model
 		choices := chatList(chunk["choices"])
@@ -576,6 +589,9 @@ func streamNativeChat(model string, include bool, src io.Reader, emit func([]byt
 	if err != nil {
 		return result, err
 	}
+	if bad, name := tcTracker.truncated(); bad {
+		result.TruncatedToolCall = name
+	}
 	if err := filter.flush(sendText); err != nil {
 		return result, err
 	}
@@ -610,6 +626,116 @@ type chatTool struct {
 	name, args strings.Builder
 }
 type chatTools map[int]*chatTool
+
+const maxTrackedToolArgsBytes = 512 * 1024
+
+type trackedStreamTool struct {
+	name     strings.Builder
+	args     strings.Builder
+	overflow bool
+}
+
+type anonToolKey int
+
+// streamToolCallTracker accumulates streamed tool_calls[].function.arguments
+// by index/id and verifies JSON validity at stream end without mutating bytes.
+type streamToolCallTracker struct {
+	calls   map[any]*trackedStreamTool
+	order   []any
+	idToKey map[string]any
+	lastKey any
+	anonSeq int
+}
+
+func (tr *streamToolCallTracker) observe(chunk map[string]any) {
+	for _, v := range chatList(chunk["choices"]) {
+		choice := chatMap(v)
+		delta := chatMap(choice["delta"])
+		for _, raw := range chatList(delta["tool_calls"]) {
+			tc := chatMap(raw)
+			if tc == nil {
+				continue
+			}
+			id := chatString(tc["id"])
+			var key any
+			if n, ok := tc["index"].(float64); ok {
+				key = int(n)
+				if id != "" {
+					if tr.idToKey == nil {
+						tr.idToKey = map[string]any{}
+					}
+					tr.idToKey[id] = key
+				}
+			} else if id != "" {
+				if prev, exists := tr.idToKey[id]; exists {
+					key = prev
+				} else {
+					key = id
+					if tr.idToKey == nil {
+						tr.idToKey = map[string]any{}
+					}
+					tr.idToKey[id] = id
+				}
+			} else if tr.lastKey != nil {
+				key = tr.lastKey
+			} else {
+				tr.anonSeq++
+				key = anonToolKey(tr.anonSeq)
+			}
+			tr.lastKey = key
+			tr.append(key, chatMap(tc["function"]), false)
+		}
+		if fc := chatMap(delta["function_call"]); chatString(fc["name"]) != "" || chatString(fc["arguments"]) != "" {
+			tr.append("__fc__", fc, true)
+		}
+	}
+}
+
+func (tr *streamToolCallTracker) append(key any, fn map[string]any, legacy bool) {
+	if fn == nil {
+		return
+	}
+	if tr.calls == nil {
+		tr.calls = map[any]*trackedStreamTool{}
+	}
+	entry := tr.calls[key]
+	if entry == nil {
+		entry = &trackedStreamTool{}
+		tr.calls[key] = entry
+		tr.order = append(tr.order, key)
+	}
+	if !legacy || entry.name.Len() == 0 {
+		entry.name.WriteString(chatString(fn["name"]))
+	}
+	if args := chatString(fn["arguments"]); args != "" && !entry.overflow {
+		if entry.args.Len()+len(args) > maxTrackedToolArgsBytes {
+			entry.overflow = true
+		} else {
+			entry.args.WriteString(args)
+		}
+	}
+}
+
+func (tr *streamToolCallTracker) truncated() (bool, string) {
+	for _, key := range tr.order {
+		entry := tr.calls[key]
+		if entry == nil || entry.overflow {
+			continue
+		}
+		raw := strings.TrimSpace(entry.args.String())
+		if raw == "" {
+			continue
+		}
+		if !json.Valid([]byte(raw)) {
+			name := strings.TrimSpace(entry.name.String())
+			if name == "" {
+				name = "unknown"
+			}
+			return true, name
+		}
+	}
+	return false, ""
+}
 
 func (tools chatTools) merge(index int, tc, fn map[string]any, legacy bool) {
 	tool := tools[index]

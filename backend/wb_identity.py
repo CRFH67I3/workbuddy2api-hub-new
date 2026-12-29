@@ -17,21 +17,20 @@
      - X-Product: SaaS
      - UA: VSCode/<宿主版本> CodeBuddy/<扩展版本>
      - 国际版端点: www.workbuddy.ai，国内版端点: www.workbuddy.cn
-     - 版本与头族取自官方扩展 4.12.44272834（Open VSX
+     - 版本与头族取自官方扩展 5.1.46889733（Open VSX
        `Tencent-Cloud.coding-copilot` 解包源码）：product.json 里
-       productName=CodeBuddy、platform=VSCode、deploymentType=SaaS、
-       productVersion=4.12.44272834；UA 由
+       productName=CodeBuddy、platform=VSCode、deploymentType=SaaS；UA 由
        UserAgentHttpInterceptor.buildUserAgent 拼成
        `<platform>/<platformVersion> <productName>/<productVersion>`，
        platformVersion 是宿主的 VSCode 版本（扩展从 vscode.env 取），
        hub 没有宿主，默认 1.151.1，可用 WB_VSCODE_IDE_VERSION 覆盖。
 
   3. 官方 CodeBuddy CLI (cli):
-     - X-IDE-Type / X-IDE-Name: CLI、X-IDE-Version: 2.191.9
+     - X-IDE-Type / X-IDE-Name: CLI、X-IDE-Version: 2.192.0
      - X-Product: SaaS
      - X-Agent-Intent: craft、X-Agent-Purpose: conversation、X-Agent-Type: main、
        X-Agent-Runtime: other、X-Agent-Core: agent-cli
-     - UA: CLI/2.191.9 CodeBuddy/2.191.9（官方 buildUserAgent：platform 段 +
+     - UA: CLI/2.192.0 CodeBuddy/2.192.0（官方 buildUserAgent：platform 段 +
        productName 段；adapter 先删掉 SDK 的 user-agent，CLI 也没有
        userAgentExtension，所以没有第三段）
      - OpenAI Node SDK 7.39.0 的 x-stainless-* 指纹头（见
@@ -45,7 +44,7 @@
      - 国际版端点: www.workbuddy.ai（官方 product.json 是 www.codebuddy.ai；本网关
        因解析不了 codebuddy.ai 走 workbuddy.ai，属已知 endpoint 差异），国内版
        端点: copilot.tencent.com
-     取值来源：官方 npm 包 @tencent-ai/codebuddy-code 2.191.9 解包核对
+     取值来源：官方 npm 包 @tencent-ai/codebuddy-code 2.192.0 解包核对
      （product.json 的产品常量、dist 里的 header 常量 / buildUserAgent /
      请求头组装 / 请求体处理器；openai ^7.39.0）。
 
@@ -55,9 +54,11 @@ code 11-128（`conversation id missing`）。ID 形态按 5.8.4 实测：会话 
 连字符的 UUID，请求/消息 id 是 32 位无连字符 hex（UUIDv7），见 uuid7。
 """
 
+import base64
 import gzip
 import hashlib
 import io
+import json
 import os
 import platform
 import secrets
@@ -79,7 +80,7 @@ DESKTOP_CLI_INTL = "2.185.0"
 # 注意 Electron 主进程自己发的旁路请求（msg-center / conversations）UA 是
 # workbuddy-ai/... workbuddy-ai/...，两者不是同一条链路，别照抄错。
 DESKTOP_UA_INTL = (
-    f"WorkBuddy/{DESKTOP_VERSION_INTL} workbuddy-ai/{DESKTOP_VERSION_INTL} CLI/{DESKTOP_CLI_INTL}"
+    f"WorkBuddy/{DESKTOP_VERSION_INTL} WorkBuddy/{DESKTOP_VERSION_INTL} CLI/{DESKTOP_CLI_INTL}"
 )
 # CN version defaults from official 5.13.2 installer package (built 2026-12-16).
 DESKTOP_VERSION_CN = "5.13.2"
@@ -87,11 +88,18 @@ DESKTOP_CLI_CN = "2.185.0"
 DESKTOP_UA_CN = (
     f"WorkBuddy/{DESKTOP_VERSION_CN} WorkBuddy/{DESKTOP_VERSION_CN} CLI/{DESKTOP_CLI_CN}"
 )
+# Experimental CN Linux desktop identity (official Linux deb latest 5.11.8 / CLI 2.176.0).
+# turing-sdk only ships darwin/win32 binaries, so official Linux emits this 64-char
+# truncated X-Device-Token-Error instead of X-Device-Token.
+LINUX_DESKTOP_VERSION_CN = "5.11.8"
+LINUX_DESKTOP_CLI_CN = "2.176.0"
+LINUX_SDK_VERSION = "6.25.0"
+LINUX_DEVICE_TOKEN_ERROR = "Turing SDK is only supported on desktop macOS and Windows (curre"
 
 #: 官方 CodeBuddy CLI 的版本号：npm 包 @tencent-ai/codebuddy-code 的 package
 #: version。product.json 没有覆盖 platformVersion / productVersion，所以
-#: buildUserAgent 的两段（CLI / CodeBuddy）都用它。2.191.9 为官方包解包核对值。
-DEFAULT_IDE_VERSION = "2.191.9"
+#: buildUserAgent 的两段（CLI / CodeBuddy）都用它。2.192.0 为官方包解包核对值。
+DEFAULT_IDE_VERSION = "2.192.0"
 #: 官方 CLI 的 UA 公式（dist 里的 buildUserAgent）：
 #:   <platform>/<platformVersion> + <applicationName|productName>/<productVersion>
 #:   + 可选 userAgentExtension
@@ -169,14 +177,14 @@ CLI_BODY_DROP_FIELDS = (
     "previous_response_id",
 ) + CLIENT_ONLY_CHAT_FIELDS
 
-# 官方 VSCode 扩展 4.12.44272834（Open VSX `Tencent-Cloud.coding-copilot`，
-# 2026-12-05）：productName=CodeBuddy、platform=VSCode、
-# deploymentType=SaaS、productVersion=4.12.44272834。
+# 官方 VSCode 扩展 5.1.46889733（Open VSX `Tencent-Cloud.coding-copilot`，
+# 2026-12-24）：productName=CodeBuddy、platform=VSCode、
+# deploymentType=SaaS。
 # UA 由 UserAgentHttpInterceptor.buildUserAgent 拼成
 # `<platform>/<platformVersion> <productName>/<productVersion>`；其中
 # platformVersion 是宿主的 VSCode 版本（扩展从 vscode.env 取），hub 没有宿主，
 # 默认 1.151.1，可用 WB_VSCODE_IDE_VERSION 覆盖。
-VSCODE_PRODUCT_VERSION = "4.12.44272834"
+VSCODE_PRODUCT_VERSION = "5.1.46889733"
 VSCODE_IDE_VERSION = "1.151.1"
 VSCODE_PLATFORM = "VSCode"
 VSCODE_PRODUCT_NAME = "CodeBuddy"
@@ -241,23 +249,57 @@ def _version(key):
     return str(_VERSION_OVERRIDES.get(key) or _VERSION_DEFAULTS[key])
 
 
-def desktop_version(realm):
+def cn_client_platform(accounts_dir=None):
+    """Return 'linux' if experimental CN Linux outbound platform is enabled, else ''."""
+    env = str(os.environ.get("WB_CN_CLIENT_PLATFORM") or "").strip().lower()
+    if env:
+        return "linux" if env == "linux" else ""
+    if accounts_dir:
+        try:
+            return wb_settings.normalize_client_platform(
+                wb_settings.upstream_config(accounts_dir).get("client_platform", ""))
+        except Exception:
+            return ""
+    return ""
+
+
+def cn_linux_client_enabled(accounts_dir=None, realm="cn", product="workbuddy"):
+    """Experimental Linux 5.11.8 outbound identity applies ONLY to CN desktop."""
+    return (
+        realm == "cn"
+        and normalize_product(product) == PRODUCT_DESKTOP
+        and cn_client_platform(accounts_dir) == "linux"
+    )
+
+
+def desktop_version(realm, accounts_dir=None):
+    if (realm == "cn" and "desktop_cn" not in _VERSION_OVERRIDES
+            and cn_linux_client_enabled(accounts_dir, realm)):
+        return LINUX_DESKTOP_VERSION_CN
     return _version("desktop_cn" if realm == "cn" else "desktop_intl")
 
 
-def desktop_ua(realm):
-    app = desktop_version(realm)
+def desktop_ua(realm, accounts_dir=None):
+    app = desktop_version(realm, accounts_dir=accounts_dir)
     if realm == "cn" and "desktop_cli" not in _VERSION_OVERRIDES:
-        cli = DESKTOP_CLI_CN
+        if cn_linux_client_enabled(accounts_dir, realm):
+            cli = LINUX_DESKTOP_CLI_CN
+        else:
+            cli = DESKTOP_CLI_CN
     else:
         cli = _version("desktop_cli")
-    product = "WorkBuddy" if realm == "cn" else "workbuddy-ai"
-    return "WorkBuddy/%s %s/%s CLI/%s" % (app, product, app, cli)
+    return "WorkBuddy/%s WorkBuddy/%s CLI/%s" % (app, app, cli)
 
 
-def checkin_ua(realm):
-    """Electron full browser UA sent by desktop 5.13.4/5.13.2 on checkin endpoints."""
-    ver = desktop_version(realm)
+def checkin_ua(realm, accounts_dir=None):
+    """Electron full browser UA sent by desktop 5.13.4/5.13.2 (or CN Linux 5.11.8) on checkin endpoints."""
+    ver = desktop_version(realm, accounts_dir=accounts_dir)
+    if realm == "cn" and cn_linux_client_enabled(accounts_dir, realm):
+        return (
+            "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 "
+            "(KHTML, like Gecko) WorkBuddy/%s Chrome/138.0.7204.251 Electron/37.10.3 Safari/537.36"
+            % ver
+        )
     if realm == "cn":
         brand = "WorkBuddy/%s" % ver
     else:
@@ -279,11 +321,12 @@ def _client_platform():
     return name or "linux"
 
 
-def desktop_client_headers(realm):
+def desktop_client_headers(realm, accounts_dir=None):
     """Outbound X-Client-* trio shared by CN (5.11.3+) and Intl (5.11.7+) desktop captures."""
+    cn_linux = cn_linux_client_enabled(accounts_dir, realm)
     return {
-        "X-Client-Version": desktop_version(realm),
-        "X-Client-Platform": _client_platform(),
+        "X-Client-Version": desktop_version(realm, accounts_dir=accounts_dir),
+        "X-Client-Platform": "linux" if cn_linux else _client_platform(),
         "X-Client-Product": "WorkBuddy" if realm == "cn" else "workbuddy-ai",
     }
 
@@ -487,7 +530,7 @@ def new_request_trace_id():
 
 
 def vscode_trace_headers():
-    """官方 VSCode 扩展 4.12.44272834 的链路头族（B3，无 traceparent）。
+    """官方 VSCode 扩展 5.1.46889733 的链路头族（B3，无 traceparent）。
 
     官方 model-provider 的 trace span 头（`OpenTelemetrySpan.requestHeaders`）：
     `X-Trace-ID` = `X-B3-TraceId` = traceId；`X-B3-SpanId` 是每请求随机的
@@ -557,8 +600,9 @@ def build_identity_headers(product, realm, uid, token,
         conv_req_id = str(turn_request_id or "").strip() or new_message_id()
 
     if product == PRODUCT_DESKTOP:
-        client_ver = desktop_version(realm)
-        chat_ua = desktop_ua(realm)
+        cn_linux = cn_linux_client_enabled(accounts_dir, realm, product)
+        client_ver = desktop_version(realm, accounts_dir=accounts_dir)
+        chat_ua = desktop_ua(realm, accounts_dir=accounts_dir)
         headers = {
             "X-Agent-Intent": "craft",
             "X-Agent-Purpose": "conversation",
@@ -578,7 +622,7 @@ def build_identity_headers(product, realm, uid, token,
             "X-Conversation-Message-ID": msg_id,
             "X-Request-ID": msg_id,
         }
-        headers.update(desktop_client_headers(realm))
+        headers.update(desktop_client_headers(realm, accounts_dir=accounts_dir))
         compat = desktop_chat_compat_enabled(accounts_dir)
         headers.update(trace_headers(with_parent=compat))
         if compat:
@@ -589,13 +633,40 @@ def build_identity_headers(product, realm, uid, token,
             sdk_headers.pop("x-stainless-timeout", None)
             headers.update(sdk_headers)
             headers["X-Agent-Runtime"] = "local-agent"
-            headers["X-Agent-Core"] = "agent-cli"
+            if not cn_linux:
+                headers["X-Agent-Core"] = "agent-cli"
+                if str(token or "").startswith(("ck_", "pt_")):
+                    headers["X-Auth-Method"] = "api_key"
+                else:
+                    headers["X-Auth-Method"] = "bearer"
+                    userinfo = {"uin": str(uid or "")}
+                    if enterprise_id:
+                        userinfo["owner_uin"] = str(enterprise_id)
+                    userinfo["token_source"] = "bearer"
+                    raw_ui = json.dumps(userinfo, separators=(",", ":")).encode("utf-8")
+                    headers["X-Userinfo"] = base64.b64encode(raw_ui).decode("ascii")
+                headers["X-Feature-Module"] = "chat"
             headers["baggage"] = (
                 "buddyId=,buddyName=,codebuddy.session_id=%s,"
                 "codebuddy.conversation_request_id=%s" % (conv, conv_req_id)
             )
+        if cn_linux:
+            headers["acp-connection-id"] = _ACP_CONNECTION_ID
+            headers["X-Requested-With"] = "XMLHttpRequest"
+            headers["X-CodeBuddy-Request"] = "1"
+            headers["baggage"] = (
+                "buddyId=,buddyName=,codebuddy.session_id=%s,"
+                "codebuddy.conversation_request_id=%s" % (conv, conv_req_id)
+            )
+            if compat:
+                headers["x-stainless-os"] = "Linux"
+                headers["x-stainless-package-version"] = LINUX_SDK_VERSION
+            headers.pop("X-Agent-Core", None)
+            headers.pop("X-Feature-Module", None)
+            headers.pop("X-Userinfo", None)
+            headers.pop("X-Auth-Method", None)
     elif product == PRODUCT_VSCODE:
-        # 官方 VSCode 扩展 4.12.44272834 的 chat 请求头（解包源码实锤）：
+        # 官方 VSCode 扩展 5.1.46889733 的 chat 请求头（解包源码实锤）：
         #   - 全局拦截器：UA / X-IDE-* / X-Product-Version（UserAgent +
         #     CustomHeadersHttpProxyInterceptor）、X-Env-ID（HttpEnvRoute）、
         #     X-Request-Trace-Id（CustomHeadersHttpProxyInterceptor，每请求一个
@@ -701,6 +772,110 @@ def build_identity_headers(product, realm, uid, token,
         headers["X-Private-Data"] = private_data
 
     return headers
+
+
+_PROC_START_MS = int(time.time() * 1000)
+_ACP_CONNECTION_ID = str(uuid7())
+
+
+def _context_window_id(seed):
+    """Deterministic UUIDv7-shaped ID derived from process start + seed."""
+    ts = _PROC_START_MS & 0xFFFFFFFFFFFF
+    digest = hashlib.sha256(str(seed or "default").encode("utf-8")).digest()
+    b = bytearray(digest[:16])
+    b[0] = (ts >> 40) & 0xFF
+    b[1] = (ts >> 32) & 0xFF
+    b[2] = (ts >> 24) & 0xFF
+    b[3] = (ts >> 16) & 0xFF
+    b[4] = (ts >> 8) & 0xFF
+    b[5] = ts & 0xFF
+    b[6] = (b[6] & 0x0F) | 0x70  # version 7
+    b[8] = (b[8] & 0x3F) | 0x80  # RFC 4122 variant
+    hx = b.hex()
+    return "%s-%s-%s-%s-%s" % (hx[0:8], hx[8:12], hx[12:16], hx[16:20], hx[20:32])
+
+
+def _reasoning_requested(body):
+    if not isinstance(body, dict):
+        return False
+    th = body.get("thinking")
+    if isinstance(th, dict):
+        th_type = str(th.get("type") or "").strip().lower()
+        if th_type == "disabled":
+            return False
+        if th_type == "enabled":
+            return True
+    disabled = ("", "none", "off", "disabled", "disable")
+    for key in ("reasoning_effort", "reasoningEffort"):
+        val = body.get(key)
+        if isinstance(val, str) and val.strip().lower() not in disabled:
+            return True
+    r = body.get("reasoning")
+    if isinstance(r, dict):
+        eff = r.get("effort")
+        if isinstance(eff, str) and eff.strip().lower() not in disabled:
+            return True
+    return False
+
+
+def _message_initiator(body):
+    msgs = body.get("messages") if isinstance(body, dict) else None
+    if isinstance(msgs, list):
+        for msg in reversed(msgs):
+            if not isinstance(msg, dict):
+                continue
+            role = str(msg.get("role") or "").strip().lower()
+            if role == "system":
+                continue
+            if role in ("tool", "assistant"):
+                return "agent"
+            content = msg.get("content")
+            if isinstance(content, list) and any(
+                isinstance(part, dict) and str(part.get("type") or "").strip().lower() == "tool_result"
+                for part in content
+            ):
+                return "agent"
+            return "user"
+    return "user"
+
+
+def inject_client_extras(body, *, cli_version=None, conv_id=None, turn_request_id=None):
+    """Align outbound chat body with 5.13.x captures (fill only when absent).
+
+    Injects cache_retention="long", reasoning_summary="auto" (when reasoning is
+    requested), and extra_vars (initiator, interactionType, harnessMetadata JSON
+    string). Never mutates caller's dict or overwrites existing keys.
+    """
+    if not isinstance(body, dict):
+        return body
+    out = None
+
+    def _mut():
+        nonlocal out
+        if out is None:
+            out = dict(body)
+        return out
+
+    if "cache_retention" not in body:
+        _mut()["cache_retention"] = CLI_CACHE_RETENTION
+    if "reasoning_summary" not in body and _reasoning_requested(body):
+        _mut()["reasoning_summary"] = "auto"
+    if "extra_vars" not in body:
+        ver = str(cli_version or DESKTOP_CLI_CN or "2.185.0")
+        seed = str(conv_id or turn_request_id or "").strip()
+        harness = json.dumps({
+            "schemaVersion": 1,
+            "harnessVersion": ver,
+            "stepIndex": 0,
+            "contextWindowId": _context_window_id(seed),
+            "agent": {"depth": 0},
+        }, separators=(",", ":"))
+        _mut()["extra_vars"] = {
+            "initiator": _message_initiator(body),
+            "interactionType": "chat",
+            "harnessMetadata": harness,
+        }
+    return out if out is not None else body
 
 
 def inject_conversation_fields(body, conv_req_id):

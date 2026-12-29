@@ -1,13 +1,19 @@
 package main
 
 import (
+	"context"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
+	"fmt"
+	"os"
 	"path/filepath"
 	"slices"
 	"strings"
 	"testing"
 	"time"
+
+	"workbuddy2api-hub/wb-gateway/internal/dispatch"
 )
 
 func diskFixtureAccount(t *testing.T, dir, id string, fields map[string]any) {
@@ -270,5 +276,240 @@ func TestDiskAccountsDynamicCatalogAndNewModels(t *testing.T) {
 		if slices.Contains(models, reject) {
 			t.Fatalf("non-chat model %q leaked into intl models: %v", reject, models)
 		}
+	}
+}
+
+func TestDiskDeviceTokenPrecedenceAndIntlOptIn(t *testing.T) {
+	resetDiskDeviceTokenCache()
+	t.Cleanup(resetDiskDeviceTokenCache)
+	dir := t.TempDir()
+	tokFile := filepath.Join(dir, "device-token.txt")
+	if err := os.WriteFile(tokFile, []byte("  v3:from-file\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	cfg := diskUpstreamDeviceConfig{DeviceToken: "from-literal", DeviceTokenFile: tokFile}
+	if got := resolveDiskDeviceToken(dir, cfg, "cn", "u1", "from-acct", "from-legacy"); got != "v3:from-file" {
+		t.Fatalf("expected file token to win for cn, got %q", got)
+	}
+	if got := resolveDiskDeviceToken(dir, cfg, "intl", "u1", "from-acct", "from-legacy"); got != "" {
+		t.Fatalf("expected intl disabled by default, got %q", got)
+	}
+	cfg.DeviceTokenIntl = true
+	if got := resolveDiskDeviceToken(dir, cfg, "intl", "u1", "from-acct", "from-legacy"); got != "v3:from-file" {
+		t.Fatalf("expected intl opt-in to send file token, got %q", got)
+	}
+	if err := os.WriteFile(tokFile, []byte(""), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	resetDiskDeviceTokenCache()
+	if got := resolveDiskDeviceToken(dir, cfg, "cn", "u1", "from-acct", "from-legacy"); got != "from-acct" {
+		t.Fatalf("expected account fallback when file empty, got %q", got)
+	}
+	if got := resolveDiskDeviceToken(dir, cfg, "cn", "u1", "", "from-legacy"); got != "from-legacy" {
+		t.Fatalf("expected legacy fallback, got %q", got)
+	}
+	if got := resolveDiskDeviceToken(dir, cfg, "cn", "u1", "", ""); got != "from-literal" {
+		t.Fatalf("expected global literal fallback, got %q", got)
+	}
+}
+
+func TestDiskDeviceTokenAcceptsSDKLengthTokens(t *testing.T) {
+	resetDiskDeviceTokenCache()
+	t.Cleanup(resetDiskDeviceTokenCache)
+	dir := t.TempDir()
+	tokFile := filepath.Join(dir, "device-token.txt")
+	// #264 / 128 KiB: 官方 native/turing-sdk 产出的 v3 令牌常见 1054-1222 字节，Windows 5.13.2 实测可达 28-38 KB。
+	for _, length := range []int{1054, 1222, 38322, 98304} {
+		token := "v3:" + strings.Repeat("A", length-3)
+		if err := os.WriteFile(tokFile, []byte(token+"\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		resetDiskDeviceTokenCache()
+		if got := readDiskDeviceTokenFile(tokFile); got != token {
+			t.Fatalf("expected %d-byte token to load, got len=%d", length, len(got))
+		}
+	}
+	if err := os.WriteFile(tokFile, []byte("v3:"+strings.Repeat("B", diskDeviceTokenMaxBytes)), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	resetDiskDeviceTokenCache()
+	if got := readDiskDeviceTokenFile(tokFile); got != "" {
+		t.Fatalf("expected oversized token to be rejected, got len=%d", len(got))
+	}
+}
+
+func TestDiskDeviceTokenDirectoryPushAndValidation(t *testing.T) {
+	resetDiskDeviceTokenCache()
+	t.Cleanup(resetDiskDeviceTokenCache)
+	dir := t.TempDir()
+	tokDir := filepath.Join(dir, "tokens")
+	if err := os.MkdirAll(tokDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	_ = os.WriteFile(filepath.Join(tokDir, "default.txt"), []byte("v3:default\n"), 0o600)
+	_ = os.WriteFile(filepath.Join(tokDir, "u1.txt"), []byte("v3:u1-file\n"), 0o600)
+	_ = os.WriteFile(filepath.Join(tokDir, "bad.txt"), []byte("v3:bad space\n"), 0o600)
+
+	if got := readDiskDeviceTokenFile(filepath.Join(tokDir, "bad.txt")); got != "" {
+		t.Fatalf("expected invalid visible-ASCII token to be rejected, got %q", got)
+	}
+	cfg := diskUpstreamDeviceConfig{DeviceToken: "v3:literal", DeviceTokenFile: tokDir}
+	if got := resolveDiskDeviceToken(dir, cfg, "cn", "u1", "v3:acct", ""); got != "v3:u1-file" {
+		t.Fatalf("expected dir u1.txt, got %q", got)
+	}
+	if got := resolveDiskDeviceToken(dir, cfg, "cn", "missing", "v3:acct", ""); got != "" {
+		t.Fatalf("expected strict no-fallback for missing UID in directory mode, got %q", got)
+	}
+	if got := resolveDiskDeviceToken(dir, cfg, "cn", "", "", ""); got != "v3:default" {
+		t.Fatalf("expected default.txt for empty UID, got %q", got)
+	}
+
+	// Shared pushed state (.wb-device-tokens.state)
+	now := float64(time.Now().Unix())
+	state := diskPushedState{
+		Accounts: map[string]diskPushedTokenEntry{
+			"u1":  {Token: "v3:push-u1", UpdatedAt: now, ExpiresAt: now + 600},
+			"exp": {Token: "v3:expired", UpdatedAt: now - 100, ExpiresAt: now - 10},
+		},
+	}
+	raw, _ := json.Marshal(state)
+	if err := os.WriteFile(filepath.Join(dir, diskDeviceTokenPushFile), raw, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	resetDiskDeviceTokenCache()
+	if got := resolveDiskDeviceToken(dir, cfg, "cn", "u1", "v3:acct", ""); got != "v3:push-u1" {
+		t.Fatalf("expected per-UID push to beat directory file, got %q", got)
+	}
+	cfgNoDir := diskUpstreamDeviceConfig{DeviceToken: "v3:literal"}
+	if got := resolveDiskDeviceToken(dir, cfgNoDir, "cn", "u2", "", ""); got != "" {
+		t.Fatalf("expected perUIDOnly to suppress global literal fallback, got %q", got)
+	}
+	if got := resolveDiskDeviceToken(dir, cfgNoDir, "cn", "exp", "", ""); got != "" {
+		t.Fatalf("expected expired pushed token to be dropped, got %q", got)
+	}
+}
+
+func TestDiskDeviceTokenCLIDefaultAndIntlGate(t *testing.T) {
+	dir := t.TempDir()
+	cfg := diskUpstreamDeviceConfig{DeviceToken: "v3:cli-tok"}
+	if !diskDeviceTokenAllowed(cfg, "cn") {
+		t.Fatal("expected CN device token enabled by default")
+	}
+	if diskDeviceTokenAllowed(cfg, "intl") {
+		t.Fatal("expected Intl device token disabled by default")
+	}
+	opts := &diskAccountOptions{AccountsDir: dir, Upstream: cfg}
+	doc := diskCredential{UID: "u-cli", Realm: "cn", AccessToken: "tok-1"}
+	info := diskAccountDetails{Product: "cli", Domain: "copilot.tencent.com"}
+	if _, _, h, _, ok := diskIdentity(doc, info, opts); !ok || h["X-Device-Token"] != "v3:cli-tok" {
+		t.Fatalf("expected X-Device-Token for CN CLI by default, ok=%v tok=%q", ok, h["X-Device-Token"])
+	}
+	docIntl := diskCredential{UID: "u-cli-intl", Realm: "intl", AccessToken: "tok-2"}
+	infoIntl := diskAccountDetails{Product: "cli", Domain: "www.workbuddy.ai"}
+	if _, _, h, _, ok := diskIdentity(docIntl, infoIntl, opts); !ok || h["X-Device-Token"] != "" {
+		t.Fatalf("expected no X-Device-Token for Intl CLI when DeviceTokenIntl=false, ok=%v tok=%q", ok, h["X-Device-Token"])
+	}
+	opts.Upstream.DeviceTokenIntl = true
+	if _, _, h, _, ok := diskIdentity(docIntl, infoIntl, opts); !ok || h["X-Device-Token"] != "v3:cli-tok" {
+		t.Fatalf("expected X-Device-Token for Intl CLI when DeviceTokenIntl=true, ok=%v tok=%q", ok, h["X-Device-Token"])
+	}
+}
+
+func TestDiskDeviceTokenLargeV3Limit(t *testing.T) {
+	dir := t.TempDir()
+	tokFile := filepath.Join(dir, "device-token.txt")
+	large := "v3:" + strings.Repeat("A", 38319)
+	if err := os.WriteFile(tokFile, []byte(large+"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	resetDiskDeviceTokenCache()
+	cfg := diskUpstreamDeviceConfig{DeviceTokenFile: tokFile}
+	if got := resolveDiskDeviceToken(dir, cfg, "cn", "u1", "", ""); got != large {
+		t.Fatalf("expected 38KB token accepted, got len=%d", len(got))
+	}
+	tooBig := "v3:" + strings.Repeat("B", diskDeviceTokenMaxBytes)
+	if err := os.WriteFile(tokFile, []byte(tooBig+"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	resetDiskDeviceTokenCache()
+	if got := resolveDiskDeviceToken(dir, cfg, "cn", "u1", "", ""); got != "" {
+		t.Fatalf("expected >64KB token rejected, got len=%d", len(got))
+	}
+}
+
+func TestDiskAccountsAllowUnlistedChatModelsSafely(t *testing.T) {
+	dir := t.TempDir()
+	// Catalog omits hy4flash-free completely (neither agents[].models nor models[]).
+	catDir := filepath.Join(dir, "catalog")
+	if err := os.MkdirAll(catDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("WB_PROXY_CATALOG_DIR", catDir)
+	cat := `{"data":{"agents":[{"name":"cli","models":["hy4.1-flash","deepseek-v4.1-flash"]}],"models":[{"id":"hy4.1-flash"},{"id":"deepseek-v4.1-flash"}]}}`
+	if err := os.WriteFile(filepath.Join(catDir, "product-config-cn.json"), []byte(cat), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	exp := time.Now().Add(time.Hour).Unix()
+	future := time.Now().Add(30 * time.Minute).Unix()
+	writeAcct := func(uid, extra string) {
+		body := fmt.Sprintf(`{"uid":%q,"accessToken":"tok-%s","domain":"copilot.tencent.com","expiresAt":%d%s}`, uid, uid, exp, extra)
+		if err := os.WriteFile(filepath.Join(dir, uid+".json"), []byte(body), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	writeAcct("cn-open", "")
+	writeAcct("cn-cool", fmt.Sprintf(`,"modelCooldowns":{"hy4flash-free":%d}`, future))
+	writeAcct("cn-allow", `,"allowedModels":["hy4.1-flash"]`)
+
+	p := &deepPolicy{}
+	if err := diskAccounts(dir, []byte(`{}`), p); err != nil {
+		t.Fatalf("diskAccounts failed: %v", err)
+	}
+	byUID := map[string]dispatch.Account{}
+	for _, a := range p.Accounts {
+		byUID[a.UID] = a
+	}
+	openAcct := byUID["cn-open"]
+	if slices.Contains(openAcct.Models, "*") || slices.Contains(openAcct.Models, "hy4flash-free") {
+		t.Fatalf("catalog Models must stay clean without wildcard or removed IDs: %v", openAcct.Models)
+	}
+	if !openAcct.AllowUnlistedChat {
+		t.Fatal("expected WorkBuddy cn account to have AllowUnlistedChat=true")
+	}
+
+	pool := dispatch.New()
+	cfg := dispatch.Config{
+		Accounts: p.Accounts,
+		Keys: []dispatch.Key{
+			{ID: "k-all", Secret: "s-all", Enabled: true},
+			{ID: "k-only", Secret: "s-only", Enabled: true, Models: []string{"hy4.1-flash"}},
+		},
+	}
+	// Unrestricted key succeeds on unlisted hy4flash-free and future promo model, and picks cn-open only.
+	for _, unlisted := range []string{"hy4flash-free", "future-promo-free"} {
+		lease, code, err := pool.Acquire(context.Background(), cfg, dispatch.Input{Secret: "s-all", Model: unlisted, Realm: "cn"}, nil)
+		if err != nil || code != 200 {
+			t.Fatalf("expected unlisted model %q admitted, got code=%d err=%v", unlisted, code, err)
+		}
+		if unlisted == "hy4flash-free" && lease.Account.UID != "cn-open" {
+			t.Fatalf("expected cooling/allowlist accounts skipped for hy4flash-free, got %s", lease.Account.UID)
+		}
+		lease.Release(200)
+	}
+	// Restricted API key is still rejected with 403.
+	if _, code, err := pool.Acquire(context.Background(), cfg, dispatch.Input{Secret: "s-only", Model: "hy4flash-free", Realm: "cn"}, nil); code != 403 || err == nil {
+		t.Fatalf("expected restricted key rejected with 403, got code=%d err=%v", code, err)
+	}
+	// CodeArts/non-WorkBuddy accounts without AllowUnlistedChat must still reject unlisted models.
+	ca := dispatch.Account{UID: "ca-1", Realm: "codearts", Enabled: true, URL: "https://example.com/v2/chat/completions", Models: []string{"glm-5.2"}}
+	if ca.AllowsModel("hy4flash-free") {
+		t.Fatal("codearts account must not accept unlisted models")
+	}
+	// Clear error message helper check.
+	if msg := admissionRejectMessage(403, errors.New("model not permitted")); msg != "model not permitted for this api key" {
+		t.Fatalf("unexpected error message: %q", msg)
+	}
+	if msg := admissionRejectMessage(503, errors.New("no eligible account")); msg != "no eligible account for requested model" {
+		t.Fatalf("unexpected error message: %q", msg)
 	}
 }

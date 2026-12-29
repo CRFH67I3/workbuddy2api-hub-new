@@ -11,6 +11,7 @@ import urllib.error
 import urllib.request
 import uuid
 import wb_accounts
+import wb_classic_sse
 import wb_codearts
 import wb_egress
 import wb_realm_fallback
@@ -18,6 +19,9 @@ import wb_redact
 from wb_usage_events import codearts_blocked_response
 import wb_settings
 import wb_upstream_pool
+
+
+ABNORMAL_FINISH_REASONS = ("error", "abort", "aborted", "network_error")
 
 
 def initialize(runtime):
@@ -354,6 +358,7 @@ class ChatRoutes:
                             write_chunk(payload)
 
             disconnect = app.Handler._ChatDisconnect(getattr(self, "connection", None), upstream)
+            tc_validator = wb_classic_sse.StreamToolCallValidator()
 
             def before_read():
                 flush_out()
@@ -450,6 +455,7 @@ class ChatRoutes:
                                     # been flushed at end of stream.
                                     pending_finish = ch["finish_reason"]
                                     ch["finish_reason"] = None
+                            tc_validator.observe_chunk(maybe)
                         # One response must carry one id. Upstream frames keep the
                         # upstream id while the text frames this gateway rewrites
                         # carry its own `chatcmpl-wb-*` one, so a single reply went
@@ -669,14 +675,41 @@ class ChatRoutes:
                         "completion_tokens_details": {"reasoning_tokens": 0},
                         "prompt_tokens_details": {"cached_tokens": 0},
                     }
-            outcome = "failed" if pending_finish == "error" else "completed"
-            if outcome == "failed":
+            finish_norm = str(pending_finish or "").strip().lower()
+            if finish_norm == "error":
+                outcome = "failed"
+            elif finish_norm in ABNORMAL_FINISH_REASONS:
+                outcome = "upstream_aborted"
+            else:
+                outcome = "completed"
+            bad_tc = tc_validator.truncated_call() if outcome == "completed" else None
+            if bad_tc:
+                trunc_msg = "工具调用被剪断（参数 JSON 不完整: %s）" % (bad_tc[0] or "unknown")
+                try:
+                    app.add_log_entry("[chat] %s model=%s" % (trunc_msg, model),
+                                      level="WARN", tag="chat")
+                except Exception:
+                    pass
+                app.record_error(getattr(upstream, "_wb_billed_model", model), 200,
+                             trunc_msg,
+                             elapsed_ms=wall, account=account.uid,
+                             usage=last_usage, stream=True, ttft_ms=first_ms,
+                             gen_ms=(wall - first_ms) if first_ms is not None else None,
+                             fp=fp, outcome="upstream_aborted", realm=realm, key=self._key_id())
+            elif outcome == "failed":
                 app.record_error(getattr(upstream, "_wb_billed_model", model), stream_error_status,
                              "upstream stream finished with error",
                              elapsed_ms=wall, account=account.uid,
                              usage=last_usage, stream=True, ttft_ms=first_ms,
                              gen_ms=(wall - first_ms) if first_ms is not None else None,
                              fp=fp, outcome="failed", realm=realm, key=self._key_id())
+            elif outcome == "upstream_aborted":
+                app.record_error(getattr(upstream, "_wb_billed_model", model), 200,
+                             "upstream stream finished abnormally: %s" % finish_norm,
+                             elapsed_ms=wall, account=account.uid,
+                             usage=last_usage, stream=True, ttft_ms=first_ms,
+                             gen_ms=(wall - first_ms) if first_ms is not None else None,
+                             fp=fp, outcome="upstream_aborted", realm=realm, key=self._key_id())
             else:
                 app.record_upstream_usage(upstream, model, last_usage, stream=True,
                              elapsed_ms=wall, ttft_ms=first_ms,
@@ -784,11 +817,25 @@ class ChatRoutes:
             first_at = result.get("first_chunk_at")
             # Measured from request arrival so streaming and non-streaming are comparable.
             first_ms = int((first_at - t_start) * 1000) if first_at else None
-            app.record_upstream_usage(upstream, model, result.get("usage"), stream=False,
-                         elapsed_ms=wall, ttft_ms=first_ms,
-                         gen_ms=(wall - first_ms) if first_ms is not None else None,
-                         fp=fp, account=account.uid, realm=realm,
-                         key=self._key_id(), effort=effort)
+            finish_norm = ""
+            if isinstance(result, dict):
+                choices = result.get("choices")
+                if isinstance(choices, list) and choices and isinstance(choices[0], dict):
+                    finish_norm = str(choices[0].get("finish_reason") or "").strip().lower()
+            if finish_norm in ABNORMAL_FINISH_REASONS:
+                app.record_error(getattr(upstream, "_wb_billed_model", model), 200,
+                             "upstream finished abnormally: %s" % finish_norm,
+                             elapsed_ms=wall, account=account.uid,
+                             usage=result.get("usage") if isinstance(result, dict) else None,
+                             stream=False, ttft_ms=first_ms,
+                             gen_ms=(wall - first_ms) if first_ms is not None else None,
+                             fp=fp, outcome="upstream_aborted", realm=realm, key=self._key_id())
+            else:
+                app.record_upstream_usage(upstream, model, result.get("usage"), stream=False,
+                             elapsed_ms=wall, ttft_ms=first_ms,
+                             gen_ms=(wall - first_ms) if first_ms is not None else None,
+                             fp=fp, account=account.uid, realm=realm,
+                             key=self._key_id(), effort=effort)
         finally:
             try:
                 body_timer.cancel()

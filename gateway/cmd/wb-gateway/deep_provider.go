@@ -22,9 +22,10 @@ import (
 var errContentBlocked = errors.New("CodeArts content blocked by upstream moderation")
 
 type providerTiming struct {
-	start time.Time
-	first time.Duration
-	done  time.Time
+	start             time.Time
+	first             time.Duration
+	done              time.Time
+	truncatedToolCall string
 }
 
 // Only the structured moderation code exempts a rejection from account
@@ -36,6 +37,39 @@ func codeArtsBlocked(obj providerObject) bool {
 			case "InferHub.ModelArts.81011.403", "81011", float64(81011):
 				return true
 			}
+		}
+	}
+	return false
+}
+
+func isCodeArtsCreditExhausted(code, text string) bool {
+	switch strings.ToUpper(strings.TrimSpace(code)) {
+	case "TM.00001050", "CREDIT_EXHAUSTED":
+		return true
+	}
+	low := strings.ToLower(text)
+	for _, sig := range []string{
+		"tm.00001050", "credit_exhausted",
+		"积分已耗尽", "积分不足", "credit exhausted", "credits exhausted",
+		"insufficient credit", "insufficient credits",
+	} {
+		if strings.Contains(low, sig) {
+			return true
+		}
+	}
+	return false
+}
+
+func isCodeArtsConcurrency(code, text string) bool {
+	if strings.EqualFold(strings.TrimSpace(code), "TM.00001041") {
+		return true
+	}
+	low := strings.ToLower(text)
+	for _, sig := range []string{
+		"tm.00001041", "并发会话", "concurrent session", "maximum number of active",
+	} {
+		if strings.Contains(low, sig) {
+			return true
 		}
 	}
 	return false
@@ -112,7 +146,7 @@ func clampCodeArtsMaxTokens(payload providerObject, meta map[string]any) {
 		}
 	}
 	if limit <= 0 {
-		return
+		limit = 65536
 	}
 	switch v := payload["max_tokens"].(type) {
 	case float64:
@@ -169,7 +203,7 @@ func parseProviderError(raw []byte) (code, msg string) {
 			}
 		}
 		if msg == "" {
-			for _, key := range []string{"message", "msg", "detail", "error"} {
+			for _, key := range []string{"message", "msg", "error_msg", "detail", "error"} {
 				if s, ok := fields[key].(string); ok && strings.TrimSpace(s) != "" {
 					msg = clean(s)
 					break
@@ -231,9 +265,9 @@ func (g *gateway) deepProvider(w http.ResponseWriter, r *http.Request, account d
 	if g.deep != nil {
 		policy = g.deep.policy.Load()
 	}
-	if realm == "raccoon" && policy != nil && body["raccoon_thinking_level"] == nil {
+	if (realm == "raccoon" || realm == "codearts") && policy != nil && body["raccoon_thinking_level"] == nil {
 		if rule, force := strings.CutPrefix(strings.ToLower(strings.TrimSpace(policy.ModelEfforts[strings.ToLower(strings.TrimSpace(model))])), "!"); rule != "" {
-			if force || (body["reasoning_effort"] == nil && body["reasoningEffort"] == nil && body["thinking"] == nil && chatMap(body["reasoning"])["effort"] == nil) {
+			if force || (body["reasoning_effort"] == nil && body["reasoningEffort"] == nil && body["thinking"] == nil && chatMap(body["reasoning"])["effort"] == nil && chatMap(body["output_config"])["effort"] == nil) {
 				body = maps.Clone(body)
 				body["reasoning_effort"] = rule
 			}
@@ -257,13 +291,11 @@ func (g *gateway) deepProvider(w http.ResponseWriter, r *http.Request, account d
 		}
 		payload, err = providerChatBodyPlanForDir(realm, route, model, accountsDir, body, responsePlan)
 		if err == nil && realm == "codearts" {
-			accountsDir := ""
-			if policy != nil {
-				accountsDir = policy.AccountsDir
-			}
+			var modelMeta map[string]any
 			if meta, _ := readProviderCatalogMetadata(accountsDir, "codearts"); meta != nil {
-				clampCodeArtsMaxTokens(payload, meta[strings.ToLower(strings.TrimSpace(model))])
+				modelMeta = meta[strings.ToLower(strings.TrimSpace(model))]
 			}
+			clampCodeArtsMaxTokens(payload, modelMeta)
 		}
 	}
 	if err != nil {
@@ -340,17 +372,24 @@ func (g *gateway) deepProvider(w http.ResponseWriter, r *http.Request, account d
 		if policy.Upstream.HeaderSeconds > 0 {
 			headerTimeout = time.Duration(policy.Upstream.HeaderSeconds * float64(time.Second))
 		}
-		if policy.Upstream.IdleSeconds > 0 {
+		if ms := policy.Upstream.idleMS(model, ""); ms > 0 {
+			idleTimeout = time.Duration(ms) * time.Millisecond
+		} else if policy.Upstream.IdleSeconds > 0 {
 			idleTimeout = time.Duration(policy.Upstream.IdleSeconds * float64(time.Second))
 		}
-		if policy.Upstream.BodySeconds > 0 {
+		if ms := policy.Upstream.bodyMS(model, ""); ms > 0 {
+			bodyTimeout = time.Duration(ms) * time.Millisecond
+		} else if policy.Upstream.BodySeconds > 0 {
 			bodyTimeout = time.Duration(policy.Upstream.BodySeconds * float64(time.Second))
 		}
 	}
 	timer := time.AfterFunc(headerTimeout, func() { cancel(errHeader) })
 	headerStarted := time.Now()
-	res, err := g.upstream.RoundTrip(g.trace(req))
+	res, err := g.upstreamFor(account.UID).RoundTrip(g.trace(req))
 	timer.Stop()
+	if err != nil && account.UID != "" {
+		g.dropAccountIdle(account.UID)
+	}
 	if err == nil && g.deep != nil && g.deep.pool != nil && account.UID != "" {
 		switch res.StatusCode {
 		case http.StatusOK:
@@ -385,6 +424,16 @@ func (g *gateway) deepProvider(w http.ResponseWriter, r *http.Request, account d
 			// Explicit CloudWAF block: never penalize the account or rotate.
 			return nil, 400, &providerHTTPError{status: 400, waf: true, code: errCode, message: errMsg}
 		}
+		if realm == "codearts" && (status == http.StatusBadRequest || status == http.StatusPaymentRequired || status == http.StatusTooManyRequests) && isCodeArtsCreditExhausted(errCode, rawErrText+" "+errMsg) {
+			status = http.StatusTooManyRequests
+			if g.deep != nil && g.deep.pool != nil && account.UID != "" {
+				g.deep.pool.CooldownAccount(account.UID, 10*time.Minute)
+			}
+		} else if realm == "codearts" && (status == http.StatusBadRequest || status == http.StatusTooManyRequests) && isCodeArtsConcurrency(errCode, rawErrText+" "+errMsg) {
+			// Concurrent session limit (TM.00001041) is transient; rotate on 429
+			// without parking the whole account for 10 minutes.
+			status = http.StatusTooManyRequests
+		}
 		logSnippet := errMsg
 		if logSnippet == "" {
 			logSnippet = strings.TrimSpace(strings.NewReplacer("\r", " ", "\n", " ").Replace(string(rawErrBody)))
@@ -395,16 +444,23 @@ func (g *gateway) deepProvider(w http.ResponseWriter, r *http.Request, account d
 		if logSnippet != "" {
 			log.Printf("Go provider %s HTTP %d (uid=%s model=%s): %s", realm, status, account.UID, model, logSnippet)
 		}
-		if realm == "raccoon" && (errCode == "200109" || errCode == "200108" || strings.Contains(string(rawErrBody), "200109")) && g.deep != nil && g.deep.pool != nil {
-			// Account-level risk control, not a normal rate limit: retries are
-			// counted as new abnormal calls and extend the ban. Park the whole
-			// account and never probe during the window. 200109's wording is
-			// "几小时" (>=4h), 200108 is measured at 12h.
-			delay := 4 * time.Hour
-			if errCode == "200108" {
-				delay = 12 * time.Hour
+		if realm == "raccoon" && g.deep != nil && g.deep.pool != nil {
+			combined := errCode + " " + string(rawErrBody) + " " + errMsg
+			rcCode := ""
+			switch {
+			case errCode == "200108" || strings.Contains(combined, "200108"):
+				rcCode = "200108"
+			case errCode == "200109" || strings.Contains(combined, "200109") ||
+				strings.Contains(combined, "存在异常调用") || strings.Contains(combined, "检测到异常调用") || strings.Contains(combined, "非官方客户端"):
+				rcCode = "200109"
 			}
-			g.deep.pool.CooldownAccount(account.UID, delay)
+			if rcCode != "" {
+				delay := 4 * time.Hour
+				if rcCode == "200108" {
+					delay = 12 * time.Hour
+				}
+				g.deep.pool.CooldownAccount(account.UID, delay)
+			}
 		}
 		if status < 400 || status > 599 {
 			status = 502
@@ -470,11 +526,17 @@ func (g *gateway) deepProvider(w http.ResponseWriter, r *http.Request, account d
 			// to model generation time.
 			pt.done = time.Now()
 		}
+		if len(timing) > 0 && timing[0] != nil && result.TruncatedToolCall != "" {
+			timing[0].truncatedToolCall = result.TruncatedToolCall
+		}
 		final, usage, err = result.Final, input.usage, translateErr
 		if input.blocked {
 			// If SSE headers are committed, only the error event and ledger
 			// can express the rejection. Never replay to another account.
 			return usage, http.StatusForbidden, errContentBlocked
+		}
+		if realm == "codearts" && input.creditExhausted && g.deep != nil && g.deep.pool != nil && account.UID != "" {
+			g.deep.pool.CooldownAccount(account.UID, 10*time.Minute)
 		}
 		status = input.status
 	}

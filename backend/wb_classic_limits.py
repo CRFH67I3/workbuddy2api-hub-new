@@ -360,7 +360,7 @@ def account_inflight_snapshot():
         return dict(app._ACCOUNT_INFLIGHT)
 
 
-def schedule_500_token_refresh(account, delay=60.0):
+def schedule_500_token_refresh(account, delay=60.0, renew=None):
     """无业务码上游 500 后的延迟后台凭证刷新（同账号 5 分钟去重）。
 
     仅对可刷新 OAuth 账号生效；API Key、缺少 refresh_token 或已确认吊销的账号直接跳过。
@@ -378,9 +378,13 @@ def schedule_500_token_refresh(account, delay=60.0):
             return False
         app._TOKEN_REFRESH_500_PENDING[account.uid] = now + 300.0
 
+    renew = renew or wb_accounts.prepare_refresh(account)
+
     def _do_refresh():
+        if getattr(account, "_retired", False):
+            return
         try:
-            ok = bool(account.refresh())
+            ok = bool(renew())
             if ((ok or getattr(account, "refresh_revocation_confirmed", getattr(account, "refresh_revoked", False)))
                     and callable(getattr(account, "save", None))
                     and app.ACCOUNTS_DIR and os.path.isdir(app.ACCOUNTS_DIR)):
@@ -591,6 +595,8 @@ def http_error_detail(exc, limit=600):
         raw = exc.read(limit)
     except Exception:
         return ""
+    if not isinstance(raw, (bytes, bytearray)):
+        raw = str(raw or "").encode("utf-8", "replace")
     try:
         exc.wb_body = raw
     except Exception:
@@ -600,11 +606,20 @@ def http_error_detail(exc, limit=600):
 
 def read_http_error(exc, limit=600):
     """The body read by http_error_detail, or a fresh read for other errors."""
-    raw = getattr(exc, "wb_body", None)
+    try:
+        raw = getattr(exc, "wb_body", None)
+    except Exception:
+        # Python 3.9 HTTPError(fp=None) delegates __getattr__ into
+        # tempfile._TemporaryFileWrapper without a 'file' attribute (KeyError).
+        raw = None
     if raw is not None:
+        if not isinstance(raw, (bytes, bytearray)):
+            raw = str(raw or "").encode("utf-8", "replace")
         return raw[:limit]
     try:
         raw = exc.read(limit)
+        if not isinstance(raw, (bytes, bytearray)):
+            raw = str(raw or "").encode("utf-8", "replace")
         if os.environ.get("WB_CACHE_HTTP_ERROR_BODY", "").strip().lower() in ("1", "true", "yes", "on"):
             exc.wb_body = raw
         return raw
@@ -632,7 +647,9 @@ def is_channel_rejection(status, detail):
             return False
     text = detail if isinstance(detail, str) else ""
     low = text.lower()
-    return "11-128" in low or "unapproved channel" in low
+    return ("11-128" in low
+            or "unapproved channel" in low
+            or bool(re.search(r'"code"\s*:\s*"?11128(?![0-9])', low)))
 
 
 def _dump_sha12(value):

@@ -52,11 +52,15 @@ def panel_options(app):
                          daily_chat_random=not bool(
                              wb_settings.daily_chat_times(app.ACCOUNTS_DIR))),
         "token_keepalive": wb_settings.token_keepalive(app.ACCOUNTS_DIR),
+        "session_heartbeat": wb_settings.session_heartbeat_config(app.ACCOUNTS_DIR),
+        "device_token_feeder": app._panel_device_token_feeder_status(app.ACCOUNTS_DIR),
         "ui_language": wb_settings.ui_language(app.ACCOUNTS_DIR),
         "pricing_variant_inherit": wb_settings.pricing_variant_inherit(app.ACCOUNTS_DIR),
         "pricing_enabled": wb_settings.pricing_enabled(app.ACCOUNTS_DIR),
         "auto_switch_product": wb_settings.auto_switch_product(app.ACCOUNTS_DIR),
         "auto_switch_products": wb_settings.auto_switch_products(app.ACCOUNTS_DIR),
+        "default_login_products": wb_settings.default_login_products(app.ACCOUNTS_DIR),
+        "login_warmup_minutes": wb_settings.login_warmup_minutes(app.ACCOUNTS_DIR),
         "enable_anthropic_messages": wb_settings.enable_anthropic_messages(app.ACCOUNTS_DIR),
         "tts_enabled": wb_settings.audio_enabled(app.ACCOUNTS_DIR, "tts"),
         "asr_enabled": wb_settings.audio_enabled(app.ACCOUNTS_DIR, "asr"),
@@ -217,6 +221,70 @@ def panel_options(app):
     }
 
 
+DEVICE_TOKEN_PUT_MAX_BYTES = 256 * 1024
+
+
+def device_token_get(app, handler):
+    """Return redacted device-token status without exposing any token value."""
+    return handler._json(200, app._panel_device_token_status(app.ACCOUNTS_DIR))
+
+
+def device_token_account_get(app, handler, uid):
+    """Return redacted per-account X-Device-Token resolution diagnostics."""
+    acct = app.POOL.get(uid) if getattr(app, "POOL", None) is not None else None
+    if acct is None:
+        return handler._error(404, "account not found", "invalid_request_error")
+    return handler._json(200, wb_accounts.account_device_token_status(app.ACCOUNTS_DIR, acct))
+
+
+def device_token_put(app, handler, uid=""):
+    """Accept a pushed global or per-UID device token (max 256 KiB body)."""
+    import json as _json
+    try:
+        length = int(handler.headers.get("Content-Length") or 0)
+    except (TypeError, ValueError):
+        return handler._error(400, "invalid Content-Length", "invalid_request_error")
+    if length < 0 or length > DEVICE_TOKEN_PUT_MAX_BYTES:
+        return handler._error(400, "invalid body (max 256 KiB)", "invalid_request_error")
+    try:
+        raw = handler.rfile.read(length) if length > 0 else b""
+        if len(raw) > DEVICE_TOKEN_PUT_MAX_BYTES:
+            return handler._error(400, "invalid body (max 256 KiB)", "invalid_request_error")
+        payload = _json.loads(raw.decode("utf-8")) if raw else {}
+    except Exception:
+        return handler._error(400, "invalid json", "invalid_request_error")
+    if not isinstance(payload, dict):
+        return handler._error(400, "body must be a JSON object", "invalid_request_error")
+    token = payload.get("token")
+    ttl_seconds = payload.get("ttl_seconds", 0)
+    if ttl_seconds is None:
+        ttl_seconds = 0
+    try:
+        status = wb_accounts.set_pushed_device_token(
+            app.ACCOUNTS_DIR, token, uid=uid, ttl_seconds=ttl_seconds
+        )
+    except ValueError as exc:
+        return handler._error(400, str(exc), "invalid_request_error")
+    except Exception as exc:
+        app.log("device token push failed: %s" % type(exc).__name__,
+                level="WARN", tag="settings")
+        return handler._error(500, "device token push failed", "server_error")
+    return handler._json(200, {"ok": True, "device_token_status": status})
+
+
+def device_token_delete(app, handler, uid="", clear_all=False):
+    """Clear pushed global, single-UID, or all device tokens."""
+    try:
+        status = wb_accounts.clear_pushed_device_token(
+            app.ACCOUNTS_DIR, uid=uid, clear_all=clear_all
+        )
+    except Exception as exc:
+        app.log("device token clear failed: %s" % type(exc).__name__,
+                level="WARN", tag="settings")
+        return handler._error(500, "device token clear failed", "server_error")
+    return handler._json(200, {"ok": True, "device_token_status": status})
+
+
 def device_token_reload(app, handler):
     """Reload the cached device token without exposing the token itself."""
     try:
@@ -228,6 +296,33 @@ def device_token_reload(app, handler):
                            "invalid_request_error")
     return handler._json(200, {
         "ok": True,
+        "device_token_status": app._panel_device_token_status(app.ACCOUNTS_DIR),
+    })
+
+
+def device_token_feeder_detect(app, handler):
+    """Redetect a local official Turing SDK without running any subprocess."""
+    status = app._panel_device_token_feeder_status(app.ACCOUNTS_DIR, redetect=True)
+    return handler._json(200, {
+        "ok": True,
+        "device_token_feeder": status,
+    })
+
+
+def device_token_feeder_refresh(app, handler):
+    """Run one immediate refresh using the local official Turing SDK."""
+    import wb_device_token_feeder
+    feeder = getattr(app, "DEVICE_TOKEN_FEEDER", None)
+    if feeder is None or getattr(feeder, "accounts_dir", None) != app.ACCOUNTS_DIR:
+        feeder = wb_device_token_feeder.LocalDeviceTokenFeeder(
+            app.ACCOUNTS_DIR,
+            log=lambda msg: app.log("[设备令牌供给] %s" % msg, tag="settings"),
+        )
+    ok, fstatus = feeder.refresh_once(force=True)
+    return handler._json(200, {
+        "ok": bool(ok),
+        "error": "" if ok else (fstatus.get("last_error") or "刷新失败"),
+        "device_token_feeder": fstatus,
         "device_token_status": app._panel_device_token_status(app.ACCOUNTS_DIR),
     })
 
@@ -478,6 +573,12 @@ def _limits_and_schedule(app, handler, payload, reply):
                 app.ACCOUNTS_DIR, payload.get("token_keepalive"))
         except ValueError as exc:
             return handler._error(400, str(exc), "invalid_request_error")
+    if "session_heartbeat" in payload:
+        try:
+            reply["session_heartbeat"] = wb_settings.set_session_heartbeat_config(
+                app.ACCOUNTS_DIR, payload.get("session_heartbeat"))
+        except ValueError as exc:
+            return handler._error(400, str(exc), "invalid_request_error")
     if "ui_language" in payload:
         # Instance-wide default language. The dashboard overrides this per
         # browser with localStorage; this value is the fallback when no
@@ -691,6 +792,28 @@ def _identity_and_daily_tasks(app, handler, payload, reply):
         except ValueError as exc:
             return handler._error(400, str(exc), "invalid_request_error")
         reply["auto_switch_products"] = clean
+    if "default_login_products" in payload:
+        raw = payload.get("default_login_products")
+        if not isinstance(raw, dict):
+            return handler._error(
+                400, "default_login_products must be an object",
+                "invalid_request_error")
+        try:
+            stored = wb_settings.set_default_login_products(app.ACCOUNTS_DIR, raw)
+        except ValueError as exc:
+            return handler._error(400, str(exc), "invalid_request_error")
+        reply["default_login_products"] = stored
+    if "login_warmup_minutes" in payload:
+        raw = payload.get("login_warmup_minutes")
+        if isinstance(raw, bool):
+            return handler._error(
+                400, "login_warmup_minutes must be an integer between 0 and %d" % wb_settings.LOGIN_WARMUP_MINUTES_MAX,
+                "invalid_request_error")
+        try:
+            stored = wb_settings.set_login_warmup_minutes(app.ACCOUNTS_DIR, raw)
+        except ValueError as exc:
+            return handler._error(400, str(exc), "invalid_request_error")
+        reply["login_warmup_minutes"] = stored
     if "daily_activity" in payload:
         # Strictly a JSON boolean, like the other switches: a string "false"
         # must not be read as "on" (or the other way round).
@@ -1096,6 +1219,18 @@ def _upstreams_and_media(app, handler, payload, reply):
         except ValueError as exc:
             return handler._error(400, str(exc), "invalid_request_error")
         reply["upstream"] = app._panel_upstream_config(app.ACCOUNTS_DIR)
+        reply["device_token_status"] = app._panel_device_token_status(app.ACCOUNTS_DIR)
+    if "device_token_feeder" in payload:
+        try:
+            wb_settings.set_device_token_feeder_config(
+                app.ACCOUNTS_DIR, payload.get("device_token_feeder"))
+        except ValueError as exc:
+            return handler._error(400, str(exc), "invalid_request_error")
+        feeder = getattr(app, "DEVICE_TOKEN_FEEDER", None)
+        if feeder is not None:
+            feeder.wake()
+        reply["device_token_feeder"] = app._panel_device_token_feeder_status(
+            app.ACCOUNTS_DIR, redetect=True)
         reply["device_token_status"] = app._panel_device_token_status(app.ACCOUNTS_DIR)
     if "desktop_chat_compat" in payload:
         raw = payload.get("desktop_chat_compat")

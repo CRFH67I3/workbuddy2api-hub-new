@@ -1,6 +1,6 @@
 """GatewayDispatch mixin for the public gateway. See wb_proxy for runtime composition."""
 
-from urllib.parse import urlparse, parse_qs
+from urllib.parse import urlparse, parse_qs, unquote
 import time
 import wb_chat_scheduling
 import wb_pool_scope
@@ -28,7 +28,7 @@ class GatewayDispatch:
         if app.cors_origin_allowed(self.path):
             self.send_header("Access-Control-Allow-Origin", "*")
             self.send_header("Access-Control-Allow-Headers", "*")
-            self.send_header("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
+            self.send_header("Access-Control-Allow-Methods", "GET, POST, PUT, DELETE, OPTIONS")
         self.send_header("Content-Length", "0")
         self.end_headers()
 
@@ -95,6 +95,17 @@ class GatewayDispatch:
                 and path in ("/v1/models", "/models", "/codex/models", "/v1/media/models", "/v1/media/tasks",
                              "/v1/usage", "/v1/balance-summary") and not self._panel_ok()):
             return self._error(401, "panel password required", "invalid_request_error")
+        if path == "/settings/device-token":
+            if not self._device_token_api_ok():
+                return self._error(401, "panel password or api key required", "invalid_request_error")
+            return self._route_device_token_get()
+        if path.startswith("/settings/device-token/accounts/"):
+            uid = unquote(path[len("/settings/device-token/accounts/"):]).strip()
+            if not uid or "/" in uid:
+                return self._error(400, "invalid account uid", "invalid_request_error")
+            if not self._device_token_api_ok():
+                return self._error(401, "panel password or api key required", "invalid_request_error")
+            return self._route_device_token_account_get(uid)
         if self._is_panel_route(path) and not self._panel_ok():
             return self._error(401, "panel password required", "invalid_request_error")
         if path == app.MCP_PATH:
@@ -371,6 +382,14 @@ class GatewayDispatch:
             if not self._panel_ok():
                 return self._error(401, "panel password required", "invalid_request_error")
             return self._route_device_token_reload()
+        if path == "/settings/device-token/feeder/detect":
+            if not self._panel_ok():
+                return self._error(401, "panel password required", "invalid_request_error")
+            return self._route_device_token_feeder_detect()
+        if path == "/settings/device-token/feeder/refresh":
+            if not self._panel_ok():
+                return self._error(401, "panel password required", "invalid_request_error")
+            return self._route_device_token_feeder_refresh()
         if path == "/settings/restriction/reset":
             if not self._panel_ok():
                 return self._error(401, "panel password required", "invalid_request_error")
@@ -730,3 +749,35 @@ class GatewayDispatch:
         finally:
             if not getattr(self, "_native_held", False):
                 app._release_key_slot(self.key_entry)
+
+    def _dispatch_device_token_mut(self, method):
+        raw_path = (getattr(self, "path", "") or "").split("?", 1)[0]
+        if raw_path.startswith("/_internal/gateway/"):
+            return self._error(404, "not found", "invalid_request_error")
+        reject_ip = getattr(self, "_reject_blacklisted_ip", None)
+        if reject_ip is not None and reject_ip():
+            return
+        parsed = urlparse(self.path)
+        path = parsed.path
+        query = parse_qs(parsed.query)
+        prefix = "/settings/device-token/accounts/"
+        if path == "/settings/device-token":
+            uid = ""
+        elif path.startswith(prefix):
+            uid = unquote(path[len(prefix):]).strip()
+            if not uid or "/" in uid:
+                return self._error(400, "invalid account uid", "invalid_request_error")
+        else:
+            return self._error(404, "not found", "invalid_request_error")
+        if not self._device_token_api_ok():
+            return self._error(401, "panel password or api key required", "invalid_request_error")
+        if method == "PUT":
+            return self._route_device_token_put(uid=uid)
+        clear_all = (not uid) and (query.get("all") == ["1"])
+        return self._route_device_token_delete(uid=uid, clear_all=clear_all)
+
+    def do_PUT(self):
+        return self._dispatch_device_token_mut("PUT")
+
+    def do_DELETE(self):
+        return self._dispatch_device_token_mut("DELETE")

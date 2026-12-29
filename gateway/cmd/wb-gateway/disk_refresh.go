@@ -28,18 +28,19 @@ var (
 )
 
 type refreshAccount struct {
-	UID, Realm, Domain, EnterpriseID, Source string
-	AccessToken, RefreshToken                string
-	DeviceToken                              string
-	Device                                   string `json:"device_token"`
-	APIKey, AccountBanned, RefreshRevoked    bool
-	Enabled                                  *bool
-	ExpiresAt                                json.RawMessage
-	Proxy, ProxySlot                         string
+	UID, Realm, Domain, EnterpriseID, Source, Product string
+	AccessToken, RefreshToken                         string
+	DeviceToken                                       string
+	Device                                            string `json:"device_token"`
+	ClientPlatform                                    string `json:"-"`
+	APIKey, AccountBanned, RefreshRevoked             bool
+	Enabled                                           *bool
+	ExpiresAt                                         json.RawMessage
+	Proxy, ProxySlot                                  string
 }
 
 func refreshHeader(s string) bool {
-	if len(s) == 0 || len(s) > 32768 {
+	if len(s) == 0 || len(s) > diskDeviceTokenMaxBytes {
 		return false
 	}
 	for i := 0; i < len(s); i++ {
@@ -216,6 +217,16 @@ func diskRefreshOptionsWith(ctx context.Context, dir, uid string, tr http.RoundT
 	if !current() {
 		return errRefreshChanged
 	}
+	upCfg := readDiskUpstreamDeviceConfig(dir)
+	if diskLinuxCNClient(upCfg, a.Realm, a.Product) {
+		a.ClientPlatform = "linux"
+		a.DeviceToken = ""
+	} else if diskDeviceTokenAllowed(upCfg, a.Realm) {
+		a.DeviceToken = resolveDiskDeviceToken(dir, upCfg, a.Realm, a.UID, a.DeviceToken, a.Device)
+	} else {
+		a.DeviceToken = ""
+	}
+	a.Device = ""
 	access, refresh, expires, exchangeErr := exchangeRefresh(ctx, a, proxy, tr)
 	if revoked, ok := exchangeErr.(refreshRevocation); ok {
 		doc["refreshRevoked"] = json.RawMessage("true")
@@ -326,5 +337,42 @@ func diskRefreshProxy(dir string, a refreshAccount) (string, fileStamp, error) {
 	if proxy != "" && !strings.Contains(proxy, "://") {
 		proxy = "http://" + proxy
 	}
+	proxy = diskResolveProxyTemplate(proxy, a.UID)
 	return proxy, stamp, nil
+}
+
+// diskResolveProxyTemplate expands {uid} and {session} inside the userinfo
+// segment of a proxy URL using the same sha256("wb-sticky:"+uid)[:12] token as
+// Python wb_settings.resolve_proxy_url(). Non-template URLs pass through intact.
+func diskResolveProxyTemplate(raw, uid string) string {
+	s := strings.TrimSpace(raw)
+	if s == "" || (!strings.Contains(s, "{uid}") && !strings.Contains(s, "{session}")) {
+		return s
+	}
+	schemeEnd := strings.Index(s, "://")
+	if schemeEnd < 0 {
+		return s
+	}
+	rest := s[schemeEnd+3:]
+	slash := strings.IndexByte(rest, '/')
+	authority := rest
+	if slash >= 0 {
+		authority = rest[:slash]
+	}
+	at := strings.LastIndexByte(authority, '@')
+	if at < 0 {
+		return s
+	}
+	userinfo := authority[:at]
+	if !strings.Contains(userinfo, "{uid}") && !strings.Contains(userinfo, "{session}") {
+		return s
+	}
+	seed := strings.TrimSpace(uid)
+	if seed == "" {
+		seed = "probe"
+	}
+	sum := sha256.Sum256([]byte("wb-sticky:" + seed))
+	tok := hex.EncodeToString(sum[:])[:12]
+	replaced := strings.ReplaceAll(strings.ReplaceAll(userinfo, "{uid}", tok), "{session}", tok)
+	return s[:schemeEnd+3] + replaced + rest[at:]
 }

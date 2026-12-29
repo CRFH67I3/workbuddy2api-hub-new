@@ -1,3 +1,117 @@
+## v2.9.4
+
+- **账号表表头多选筛选（WPS / Excel 风格）**：为 WorkBuddy（`档位 / 标签 / 调用 / 状态 / 任务 / 活动 / 出口`）、CodeArts（`状态 / 出口 / 签到`）与小浣熊（`标签 / 状态 / 活动 / 出口`）三张账号表添加表头漏斗多选筛选（列内 OR、跨列 AND、联动计数、保留 0 命中已选项、搜索/全选/反选/清空/仅选），点击漏斗不触发排序且保持 `th.textContent` 清洁；新增 `tests/_test_account_col_filter.js`。
+- **Go 网关按账号 UID 隔离上游 TCP/TLS 连接池**：新增线程安全 LRU `accountTransportPool`（上限 `256` 槽，单号 `MaxIdleConns=16` / `MaxIdleConnsPerHost=6`），覆盖聊天、媒体与 Provider 请求，避免多账号在直连或同代理槽下复用同一条 TLS keep-alive 连接，传输故障仅清理故障账号空闲连接；新增 `gateway/cmd/wb-gateway/account_transport_pool_test.go`。
+- **修复桌面指纹旧版本与统一硬件参数硬编码**：`backend/wb_fingerprint.py` 移除硬编码 `5.8.4` 与全池统一的 `10.0.26220` / `20 核 24G`，新增 `derive_hardware_profile(uid, os_name)` 按账号 UID 确定性派生 Windows / macOS / Linux 系统与硬件规格并默认同步当前出站版本（`wb_tasks.py` 同步接入）；新增 `tests/_test_fingerprint_and_linux_platform.py`。
+- **实验性 CN Linux `5.11.8` 出站身份（默认关闭，仅 CN 桌面端）**：新增 `upstream.client_platform`（`""` 默认 Windows / `"linux"` Linux 5.11.8，支持环境变量 `WB_CN_CLIENT_PLATFORM` 覆盖），Python 与 Go 双内核同步对齐 5.11.8 / CLI `2.176.0` / SDK `6.25.0` / 进程级 UUIDv7 `acp-connection-id` / 4 成员 `baggage`，对话与媒体请求改发 64 字符官方报错原文 `X-Device-Token-Error` 且不发 `X-Device-Token`（刷新同时省略两头），国际版 / CLI / VSCode 不受影响；设置页「出站身份版本号」卡片内新增紧凑切换按钮。
+- **流式 `tool_calls` 省略空 `function.name`（整合 PR #276 + Go 对齐）**：Python `wb_classic_content.py::_clean_chunk_obj` 与 Go `native_chat.go::cleanChatDelta` 仅删除 `delta.tool_calls[].function.name == ""` 的空占位字段，保留有效工具名、索引、ID 与参数分片，避免客户端覆盖已收到的工具名；同步补齐 Go `TestCleanChatDeltaOmitsOnlyEmptyFunctionNames` 与 Python 用例。
+- **防止旋转 `refresh_token` 响应丢失后重放并合并并发续期（整合 PR #277）**：Python 刷新区分「确认尚未发送（`RefreshNotSent`）」与「发出后响应丢失 / 5xx / 重定向 / 残缺回包（`_RefreshUncertain`）」，强制刷新连接 `Connection: close` 且不跟随 3xx，未知结果按 `uncertainRefreshDigest` 落盘跨重启保护并保留未过期 `accessToken`；`Account.refresh()` 与各刷新入口统一 `RLock` + `prepare_refresh()` 单飞合并；新增 `tests/_test_refresh_coordination.py`、Go `refresh_contract_test.go` 与 `docs/REFRESH-ENGINE-PARITY.md`（已登记进 `release/portable.txt`）。
+- **测试**：全套 **417 个套件（311 Python + 106 JS）** 与 Go 4/4 包全量测试全部通过。
+
+## v2.9.3
+
+- **Windows 本机可选官方 `turing-sdk` 自动供给器（默认关闭，洁净室实现）**：新增 `backend/wb_device_token_feeder.py`（已注册进 `release/portable.txt`）与设置组 `device_token_feeder`（默认关闭，`interval_seconds=240`、`ttl_seconds=900`），支持自动探测 `%LOCALAPPDATA%\Programs\WorkBuddy` 最高版本 `domestic` SDK 并通过同目录 `WorkBuddy-app.exe` 以 `ELECTRON_RUN_AS_NODE=1` + `CREATE_NO_WINDOW` 静默签发，写入共享 `0600` `.wb-device-tokens.state` 供 Python / Go 双内核 5 秒热读，临时文件 `finally` 清理且错误脱敏；面板新增 `POST /settings/device-token/feeder/detect` 与 `/refresh` 一键探测/立即刷新，并补充 `docs/DEVICE-TOKEN.md` 方案 0 说明。
+- **修复 Go 网关未列明聊天模型报 `admission denied`（修复 #272）**：仅为 WorkBuddy `cn`/`intl` 聊天账号开启未列明聊天模型兜底（如 `hy4flash-free` 等未出现在缓存 `/v1/models` 中的模型），保持 `/v1/models` 清洁无通配符、严格保留账号禁用/冷却/白名单与 API Key 权限，并将笼统的 `admission denied` 替换为具体可读拒绝原因；同步托管快照 `wb_gateway_policy.py`（`allow_unlisted_chat=True`）。
+- **Go 网关与 Python 经典内核全面口径对齐与缺陷修复（两轮深度审计）**：
+  - **协议与流式**：修复 Go gzip 压缩体 `11-128` 救援与 JSON 数字码 `11128`，对齐桌面端 `harnessVersion: "2.185.0"`；补齐 Go/Python 双向 `prompt_redact`（Anthropic `tool_use.input`、Responses `custom_tool_call.input` 与 Python SSE 跨帧还原）；Python 补齐异常 `finish_reason` 归类及计费头空 `cch=` / loose 正文粘连剥离；Go & Python `/v1/messages` 流式工具调用 `stop_reason: "tool_use"` 修正（Go 同步补齐旧版 `delta.function_call` 与 DSML 恢复）；Gemini `/v1beta/models/...` 支持 chunked 传输并保留 `400`/`401`/`403`/`404`/`413`/`429` 状态码。
+  - **风控、降级与鉴权**：修复 Go `model_fallback`（`6004` 降级链）运行时切换（引入 `fallbackActive` 防止 `load()` 覆写回原模型）与 API Key 模型白名单校验；Go 补齐反代 `ip_blacklist`（仅信 loopback 与 `WB_TRUSTED_PROXIES`）、`403/11140` 默认禁用 + 15 分钟域级波次熔断、`429/14018` 冷却至次日 04:00 CST；`X-Device-Token` 刷新头 `128 KiB` / Python 推送状态 `32 MiB` / VSCode 头互斥；`deepSecret` 补齐 `Api-Key`、`X-Auth-Token`、裸 `Authorization` 与外层引号剥离。
+  - **多 Provider、余额、目录与账本**：修复 CodeArts `max_tokens` `65536` 兜底（无目录元数据也生效）与默认 `max_concurrent=1`、按模型超时与 `ModelEfforts`；修复 CodeArts / Raccoon 对 `/v1/messages`（空/`is_error` `tool_result`、`document`、`server_tool_use`、`output_config.effort`、`thinking.budget_tokens`）与无 `tools` `/v1/responses` 的兼容及 `protocolResponses` 空指针防护；Raccoon 识别 `200108`/`200109`/中文风控冷却并补齐 Python `hourly_limit: 0` 默认值；`/v1/balance-summary` 与 MCP `get_credit_balance` 补齐未开 `credit_guard` 快照、实时扣除账本 `AccountSpend` 与 `realm=all` 全出口汇总；`/v1/models` 对齐 `models_only_available` / `filter_models_by_key` / `exposed_models` / `realm: "all"` 且不广告禁用别名；`/v1/messages/count_tokens` 改为本地估算；`expiring_today_first` 统一 UTC+8；TTS 校验 `stream_format`、常驻模式支持 CORS `OPTIONS` 预检、生图透传 `quality` 与生视频遵循显式 `watermark`；账本对齐时区 `iso`、`cost_policy` 标记、大小写无关 `model_daily_token_limit` 及环境变量 `WB_WATERMARK_ENABLED` / `WB_DESKTOP_CHAT_COMPAT`。
+- **测试**：全套 414 个套件（309 Python + 105 JS）与 Go 4/4 包全量测试全部通过。
+
+## v2.9.2
+
+- **桌面端会话上报、定时心跳、吊销状态探测与构建元数据版本号兼容**：
+  - **对齐官方桌面端 `5.13.x` 会话在线协议**（默认关闭，洁净室实现）：新增 `POST /v2/plugin/auth/sessions/report`（附带每号独立 `X-Device-Id` / `X-Channel-Device-Id` / `X-Device-Name`，按指纹一次性上报）与 `/v2/plugin/auth/sessions/heartbeat`（遵守服务端 `next_heartbeat_seconds` 范围 `10..3600s`、遇 `404/501` 退避 `1800s`、遇 `401` 或 `12153` 自动停机直至重新登录）；OAuth `/auth/state` 同步携带每号 `deviceId` 头并落盘。
+  - **面板配置与生命周期探测**：设置页「网络与伪装」新增「桌面端会话上报与心跳」卡片（`session_heartbeat`，默认关闭，支持开关/最小间隔/仅国内版）；账号编辑弹窗新增「会话生命周期与状态探测」区域，并新增 `POST /accounts/session-probe` 支持单号/批量主动探测。
+  - **本机版本号兼容构建元数据后缀**：`wb_updates.is_newer()` 剥离合法的 SemVer 2.0 `+build.meta` 后缀后再做版本比较（远端 tag 仍严格只认 `vX.Y.Z`）。
+- **模型清单页移动端精简顶部（PR #268）**：`frontend/dashboard.html` 在手机壳断点（≤860px）隐藏重复的「模型清单」标题、版本后缀、说明文字与数据来源横幅，只保留已选计数、搜索框与操作按钮；测试 `tests/_test_model_catalog_mobile.js`（24 → 28 项）。
+- **CLI 身份默认支持 `X-Device-Token` 与三产品供给脚本（整合 PR #270）**：移除 Python/Go 中 CLI 身份跳过 `X-Device-Token` 的旧限制（CN 默认生效、Intl 仍由 `upstream.device_token_intl` 控制，无令牌时省略请求头且不伪造错误头）；`scripts/device-token/generate.cjs` 新增 `--client workbuddy|cli|vscode` 支持（含 VSCode `@tencent/turing-shield-sdk@1.6.3` 的 `initialize`/`fetchRiskDetect`），保留变体防呆校验与可选 `--tmf-url`；新增 `tests/_test_device_token_generator.js` 与 Go `disk_cli_device_token_test.go`。
+- **放宽 `X-Device-Token` 长度与推送体上限**：兼容 Windows 官方 WorkBuddy `5.13.2` 实测 **28–38 KB** 的完整 `v3:` 令牌及后续扩容需求，Python（`wb_accounts.py`）、Go（`disk_device_token.go`）与 `scripts/device-token/generate.cjs` 的令牌上限统一从 `4 KiB` 放宽至 **`128 KiB`（131072 字节）**，HTTP 推送请求体上限从 `16 KiB` 放宽至 **`256 KiB`**，Go 推送状态文件读取上限从 `4 MiB` 放宽至 **`32 MiB`**，并同步更新看板提示、文档与回归测试（注：部分上游或反向代理单头阈值仍可能为 `64 KiB`）。
+- **设置页视觉与布局全面整理**：
+  - 消除 Next UI 下的重复页头标题与 `decorateCompactSection` 和 `.tw-section-head` 之间的横向布局冲突；统一各卡片右上角操作区高度、按钮与开关间距。
+  - 将 `CodeArts 接入`、`小浣熊接入`、`入站 IP 黑名单`、`出站提示词双向脱敏`、`模型 6004 降级链`、`风控连坐暂停保护`、`上游正文响应超时`（2×2 思考强度网格）、`用量聚合保留窗口`、`请求列表与明细保留`、`数据备份与恢复`、`版本回退` 与 `运行信息` 等卡片内的大量内联样式迁移为语义化 CSS 类。
+  - 清理高密度拥挤卡片：`模型价格估算` 拆分为单行主操作 + 工具栏 + 可折叠策略说明，去除双「保存」按钮混用；`临期积分优先` 折叠权重数学细节并给开关加独立子面板；`积分保护` 三栏严格对齐并统一数字左对齐；`设备 Token 文件` / `网页工具网关` / `模型额度窗口探针` / `剩余用量优先调度` 折叠条改为满宽显示；`更新` 子设置整合为三行对称列表并收紧键值表列宽；`运行信息` 的 `退出面板登录` 增加危险色描边区分；修复 `网关内核 → 请求去向` 表头与数字对齐及 `会话粘滞键` 圆圈 `!` 提示徽标。
+  - 精简文案：去除 `全局提示词` 中暴露的内部编号 `11-128`，修复 `账号代理槽` 单字孤行换行。
+- **精简「账号代理槽」界面（移除易误导的订阅转换 UI）**：主界面移除依赖外部 Linux `mihomo` + `systemd` + `PyYAML` 的订阅桥输入框与按钮，仅保留开箱即用的 HTTP / HTTPS / SOCKS5 / SOCKS5H 代理槽管理与「自动发现 mihomo 端口」；后端 `wb_subbridge.py` 与 `/proxy/subbridge` 接口保留以兼容既有部署与备份。
+- **六渠道官方包横向审计对齐（Python + Go + Feeder）**：
+  - **统一刷新来源头**：Python（`wb_accounts.py`）与 Go（`disk_refresh_http.go`）国内版 `POST /v2/plugin/auth/token/refresh` 的 `X-Auth-Refresh-Source` 由 `"workbuddy"` 统一改为 **`"plugin"`**（与桌面 CN `5.13.2`、桌面 Intl `5.13.4`、CLI `2.192.0`、VSCode `5.1.46889733`、IDE CN/Intl `5.1.1` 全部 6 渠道一致）。
+  - **计费请求设备头互斥**：Python 计费请求在发送真实 `X-Device-Token` 时自动省去派生的 `X-Machine-ID` / `X-Session-ID`，避免设备标识冲突。
+  - **版本对齐**：CLI `2.191.9` → **`2.192.0`**（Python + Go `disk_accounts_identity.go` / `deep_wire.go`），VSCode 扩展 `4.12.44272834` → **`5.1.46889733`**（Python + Go）。
+  - **`generate.cjs` 变体防呆与参数补齐**：自动校验 `build/Release/turing-sdk-variant.json` 与渠道号（拒绝误将 `overseas` SDK 配 `109144`/`109137` 或将 `domestic` SDK 配 `400111`/`400101`，可用 `--allow-mismatch` 覆盖）；`binding.configure(...)` 补传第 4 个布尔参数 `false` 并支持 `--tmf-url` / `WB_TURING_TMF_URL`。
+  - **识别无连字符 `11128` 渠道拦截码**：`wb_classic_limits.is_channel_rejection()` 新增匹配 JSON `"code": 11128`（不误匹配 `111280`）。
+  - 更新 [docs/DEVICE-TOKEN.md](https://github.com/niyouqianma/workbuddy2api-hub/blob/main/docs/DEVICE-TOKEN.md) 四套官方 SDK 变体与渠道号对照表。
+- **外部设备令牌面板可视化、单账号诊断接口与国内版 401/12153 说明**：新增脱敏单账号诊断接口 `GET /settings/device-token/accounts/<uid>`（严格按五层优先级与 CLI/国际版边界返回命中来源、脱敏前缀、字节数与提示）；设置页「设备 Token 文件」卡片新增脱敏状态徽章、一键复制推送 curl 模板、一键「清空推送」及可折叠的国内版 401/12153 本地说明块；账号详情编辑弹窗新增「外部设备令牌」区域（支持逐号立即检查、复制按号推送 curl 与清除该号推送）。新增 `tests/_test_device_token_panel_ui.js`。
+- **测试**：全套 414 个套件（309 Python + 105 JS）与 Go 全量测试全部通过。
+
+### 附：不想手动折腾命令？直接交给 AI 助手代配（可选）
+
+> 官方客户端里没有现成的静态 `device-token.txt`，需通过本仓库的 `scripts/device-token/generate.cjs` 调用你本机已合法安装的官方 `native/turing-sdk` 动态生成（本仓库不内置任何闭源 SDK）。完整本机 / Docker `--push` 模板见 [**docs/DEVICE-TOKEN.md**](https://github.com/niyouqianma/workbuddy2api-hub/blob/main/docs/DEVICE-TOKEN.md)。可直接把下面这段话发给你的 AI 编程助手：
+>
+> 「请按本仓库 `docs/DEVICE-TOKEN.md` 的说明，检测我本机已安装的官方 WorkBuddy（其 `native/turing-sdk` 目录），使用 `scripts/device-token/generate.cjs` 配置每 3–4 分钟自动刷新 `X-Device-Token`（本机部署写 `device_token_file`，Docker/远程部署用 `--push`），并在执行前先列出全部命令供我确认。注意不要打印或泄露我的管理密码、API Key 或令牌正文。」
+
+## v2.9.1
+
+- **修复 `device_token_file` 的 1KB 上限导致完整 `v3:` 令牌被静默拒收（合入 PR #265，关闭 #264）**：官方 `native/turing-sdk` 生成的完整 `v3:` 设备令牌实测 **1054–1250 字节**，Python 与 Go 双内核上限统一从 `1024` 放宽到 **`4096` 字节**（读文件预留 64B 换行余量），并严格校验**单行可见 ASCII**（`0x21..0x7e`）。
+- **`X-Device-Token` 五层优先级、按号目录与双内核 5s 热读（Python + Go）**：
+  1. 按号 HTTP 推送（`PUT /settings/device-token/accounts/<uid>`）
+  2. `upstream.device_token_file`（单文件热读；或**按号目录** `<dir>/<uid>.txt` → `<dir>/<uid>`，**缺号严格不回退全局**防串号；OAuth 登录发起读 `default.txt`）
+  3. 全局 HTTP 推送（`PUT /settings/device-token`）
+  4. 账号凭据 JSON 中的 `deviceToken`
+  5. 全局静态 `upstream.device_token`（存在按号推送且无全局推送时，已知 `uid` 不回退本项）
+  - 缓存 TTL 从 `60s` 缩短为 **`5s`**；Go `deep_engine.go` 与 `deep_media.go` 在出站前按 `5s` 缓存动态刷新 `X-Device-Token`；`POST /settings/device-token/reload` 保持仅面板会话可调。
+- **双内核共享 HTTP 推送 API（免挂文件 / 跨机直推）**：新增 `GET / PUT / DELETE /settings/device-token` 及 `/settings/device-token/accounts/<uid>`（支持面板会话 `X-Panel-Token` 或 `Authorization: Bearer <api_key>`，请求体上限 16 KiB，`ttl_seconds` `0..86400`，最多 2048 个按号条目，删号自动清理）；推送状态原子写入账号目录下 `0600` 权限 `.wb-device-tokens.state`（已排除出备份导出，绝不写入 `settings.json`），状态查询仅返回脱敏摘要。
+- **外部供给脚本与文档升级**：新增零依赖 [`scripts/device-token/generate.cjs`](https://github.com/niyouqianma/workbuddy2api-hub/blob/main/scripts/device-token/generate.cjs)（支持 `--out` 原子写文件与 `--push` 直推 API，Windows 可直接通过 `ELECTRON_RUN_AS_NODE=1` 运行，仅输出长度不打印正文；不内置任何官方闭源二进制），并同步更新 [**docs/DEVICE-TOKEN.md**](https://github.com/niyouqianma/workbuddy2api-hub/blob/main/docs/DEVICE-TOKEN.md) 与看板「设备 Token 文件」脱敏状态展示。
+- **修复跨日测试红灯**：`tests/_test_checkin_state.py` 改用 `wb_time.strftime("%Y-%m-%d")` 替代硬编码日期。
+- **测试**：全套 412 个套件（309 Python + 103 JS）与 Go 全量测试全部通过。
+
+## v2.9.0
+
+- **合入社区 PR #259、#260、#261、#263**：
+  - **PR #259**：请求列表 CodeArts 行在「账号」列直接显示用户名（`user_name`），悬停显示账号名与完整 ID（含备注），按需懒加载缓存。
+  - **PR #263**：模型清单移动端布局（≤700px）新增筛选操作折叠开关，精简按钮文案，窄屏模型卡片改为三行布局；新增 `tests/_test_model_catalog_mobile.js`。
+  - **PR #260**：新登默认出站身份（`default_login_products`）、重登保留原 `product` 出站身份、新登预热后置调度（`login_warmup_minutes`，支持一键提前解除并跳过首登即签）。
+  - **PR #261**：代理槽单槽绑定上限（`max_accounts`）、`{uid}` / `{session}` 粘滞会话模板、独占槽 `reloginUid` 老号重登、快捷新增槽位与密码掩码切换，以及国内出口探测回退。
+- **`X-Device-Token` 全链路、文件优先与 60s TTL（Python + Go）**：统一 `device_token_file` > 账号 `deviceToken` > 全局 `device_token` 优先级，文件缓存 TTL 缩短为 `60s`；国内版默认开启、国际版默认关闭（新增 opt-in `upstream.device_token_intl: false`）；Python OAuth 登录链路（`POST /v2/plugin/auth/state` 与 `GET /v2/plugin/auth/token`，不发往 `LOGIN_ACCOUNT_PATH`）支持注入并持久化 `deviceToken`（支持 `CODEBUDDY_LOGIN_DEVICE_TOKEN` / `CODEBUDDY_LOGIN_DEVICE_TOKEN_FILE` 环境变量覆盖）；Go 新增 `disk_device_token.go` 并接通请求头与续期路径；新增 [docs/DEVICE-TOKEN.md](https://github.com/niyouqianma/workbuddy2api-hub/blob/main/docs/DEVICE-TOKEN.md) 说明 CN 20 次请求 `12153` 吊销原因与外部 Feeder 刷新方案。
+- **Python 异常 `finish_reason` 归类**：`backend/wb_classic_chat.py` 在流式与非流式响应中识别 `error` / `abort` / `aborted` / `network_error`；非流式保持 HTTP 200 与原响应体并记为 `upstream_aborted`，流式 `error` 记为 `failed`、其余异常记为 `upstream_aborted`。
+- **5.13.x 真机协议头对齐（Python + Go）**：`desktop_compat` 模式下非 API Key OAuth 请求补齐 `X-Auth-Method: bearer` 与 base64 JSON `X-Userinfo`（API Key 维持 `api_key` 且不发 `X-Userinfo`）；国际版 5.13.4 桌面端对话 UA 对齐双驼峰 `WorkBuddy/5.13.4 WorkBuddy/5.13.4 CLI/2.185.0`（保留 `X-Client-Product: workbuddy-ai`）。
+- **测试**：全套 412 个套件（309 Python + 103 JS）与 Go 全量测试全部通过。
+
+### 附：国内版 `X-Device-Token` 配置教程
+
+> 完整图文/排障说明见 [**docs/DEVICE-TOKEN.md**](https://github.com/niyouqianma/workbuddy2api-hub/blob/main/docs/DEVICE-TOKEN.md)。本仓库与 Docker 镜像不内置官方 `turing-sdk` / `node.exe` / Wine，也不会伪造假 token。
+
+1. **先看是否需要配**：仅使用国际版（Intl）或 CLI 身份**无需配置**（`upstream.device_token_intl` 默认为 `false`）；仅当国内版（CN）账号出现「重登后 20 次请求正常、第 21 次 `401` / `12153` 吊销」时需要配置。
+2. **准备外部定时生成的 token 文件**：用外部脚本每 **3–4 分钟**调用官方 WorkBuddy 桌面端的 `native/turing-sdk` 生成真实 `v3:...` 令牌，原子写入单行纯文本文件（≤ 1KB）：
+   - **Windows 宿主机**：用 Node 22 加载本机官方客户端 `native/turing-sdk/`，定时原子写入 `C:\workbuddy\device-token.txt`。
+   - **Linux 无头服务器**：安装 `wine64`，准备官方 `native/turing-sdk/` 与 Windows 版 `node.exe`（v22.21.1），用 `systemd.timer`（如 `OnUnitActiveSec=180s`）定时生成并原子替换；注意把 stdout/stderr 重定向到临时文件避免 `wineserver` 占用管道卡死。
+   - **Docker / NAS 部署**：建议**只读挂载目录**（如 `-v /host/path/turing-token:/app/turing-token:ro`），避免宿主机 `mv` 替换单文件后 inode 脱钩。
+3. **在网关配置路径（免重启）**：
+   - **网页看板（推荐）**：打开 **「设置 → 网络 → 设备 Token 文件」**，填入绝对路径（Docker 填容器内路径，如 `/app/turing-token/device-token.txt`）→ 点 **「保存路径」** → 点 **「重新加载」**，确认显示 `来源：文件` 与脱敏长度（之后每 60 秒自动重读）。
+   - **或编辑 `settings.json`**：在 `upstream` 中添加 `"device_token_file": "/app/turing-token/device-token.txt"`（可选 `"device_token_intl": false`），再调用 `POST /settings/device-token/reload` 立即清缓存。
+4. **重新扫码登录 CN 账号（关键）**：已有无 token 或已吊销的旧会话不会因事后补填文件而恢复。确认文件已加载后，请对 CN 账号重新执行一次 OAuth 登录——`auth/state` 与 `auth/token` 会自动携带并持久化该 `deviceToken`（不会发往 `LOGIN_ACCOUNT_PATH`）。
+5. **说明**：当前 `upstream.device_token_file` 为**全局单文件**，启用后全部非 `cli` 的 CN 账号共用同一实时 token（与 `workbuddy2api-panel` 一致）；请勿随机伪造假字符串。
+
+## v2.8.9
+
+- **v2.8.8 后全面代码审计修复（14 项 P1 + 8 项 P2）**：
+  - Go 内核：移除 `TM.00001041` 积分耗尽误判（仅按 `429` 换号短退避，不触发 10m 整号冷却）；`providerStream.next()` 放行 `event: error` 并解析嵌套 `error` / `msg`；修复 `streamToolCallTracker` 无 `index` 续片拆分与 key 碰撞，补齐 `providerTruncated` 透传，截断时保留 `[DONE]` 下发且不漏写 `review_required`；修复 `401` 跨出口回退与重试循环未重置 `providerErr`；关闭思考时不注入 `reasoning_summary: "auto"`，动态读取 `x-ide-version` 与大小写无关的 `x-conversation-id`。
+  - Python 后端：移除 `_is_credit_exhausted_message` 中的 `tm.00001041`；`open_chat` 快速 `429` 严格按 `allowed_accounts` 过滤且 `update_auth` 不在冷却期清空 `last_error`；`credit_exhausted_streak` 在重登 / `enable` / `clear_cooldown` / 非积分错误时清零；Anthropic `/v1/messages` `429` 补齐 `reset_at` 与 `Retry-After`；音频 `<3` 号池遇到 `no_usable_account` 时保留真实上游 `last_error`；`_fetch_credits_fallback` 保留旧 `prev_checkin` 时间戳且续期后刷新外层 `headers`；`sweep_growth_tasks` 先领取已达标项且跳过 `auto` 任务接取；`StreamToolCallValidator` 合并无 `index` 续片；`_reasoning_requested` 排除禁用取值。
+  - 前端面板：`todayStamp()` 对齐 `stats_tz_beijing`；任务/补签/进度条/国际版选择器排除已确认吊销账号；`openActivityHistoryFailed(realm)` 按区域过滤并过滤今日已签/异常号；`retryActivityModal` 改用 `ACTIVITY_RETRY_BUSY` 刷新计数，`runAllDailyTasks` 增加跨按钮互斥与规范空闲文案；`#logGroups` 改用分类精确筛选、`stats_tz_beijing` 时间解析与单调 `lastMark` 已读标记；`renderGrowthAccounts` / `updateGrowthOption` 跳过国际版下拉；`sweepGrowthTasks` 计入缺 `failed` 的 `ok: false`；修复 PR `#251` 手机端两条被覆盖的 CSS 规则。
+- **修复 CodeArts 积分耗尽与凭证失效处理（关闭 #243、#244、#245）**：Go 内核 `parseProviderError` 补读 `error_msg`，并将 CodeArts `HTTP 400 / 402 / 429` 及内嵌 SSE `TM.00001050` / 积分耗尽文案统一映射为 `429` 并冷却账号 10 分钟（#243）；Python 内核 `refresh_token_for` 统一识别 `refresh code has expired`、`invalid refresh token` 等失效文案以正确标记 `needs_relogin`（#244）；Python 内核 `open_chat` 对 `CREDIT_EXHAUSTED` 增加按账号指数退避（600s → 1200s → 2400s → 3600s，成功即清零）、单请求最多探测 4 个耗尽账号、全池因积分耗尽冷却时直接返回带 `reset_at` 的 `429`，并由 `wb_http_core._error` 补发 `Retry-After` 响应头（#245）。
+- **放宽 Go 内核换号重试上限（关闭 #246）**：`deep_engine.go` 新增 `deepRetryCap()`，对 `401` / `429` / 首包前瞬时失败按 `clamp(账号数 - 1, 2, 8)` 动态重试（`provider` 分支同步支持 `401` 换号），`5xx` 保持最多 2 次重试。
+- **修复「每日积分换算」小样本尖峰拉偏纵轴（关闭 #236）**：`#modelCreditTrend` 新增默认勾选的「隐藏小样本尖峰」开关（`< 10 笔且 < 100K Token`）；存在可靠样本日时将其排除出曲线与纵轴缩放，全为小样本时按灰色绘制并防止 `max <= 0` 异常，表格仍保留全部日期并标示 `小样本` 徽标。
+- **合入社区 PR #247、#249–#254（感谢 @qq928820655）**：修复 `HTTPError` 无 `fp` 时的 `http_error_detail` 崩溃（#247）、国际版积分刷新同步写入签到状态（#249）、积分明细弹窗打开滚回顶部（#250）、`≤400px` 手机端账号工具栏两排各 4 按钮对齐（#251）、签到成功后顺手刷新积分快照（#252）、签到/活跃当日闸门与积分包时间戳对齐统计时区（#253）、TTS/ASR 换号耗尽保留真实上游错误原因（#254）。
+- **5.13.x 真机协议补齐（Python + Go）**：桌面端与 CLI 出站 chat body 补齐 `cache_retention: "long"`、`reasoning_summary: "auto"`（开启思考时）与 `extra_vars`（含 `initiator` / `interactionType` / JSON 字符串 `harnessMetadata` 与按会话派生的稳定 UUIDv7 `contextWindowId`，遵循「缺才补、已有不动」）；`desktop_compat` 模式补齐 `X-Auth-Method` 与 `X-Feature-Module: chat`。
+- **流尾半截 `tool_call` JSON 校验（Python + Go）**：流式转发收尾时按 `index`/`id` 校验累计的 `tool_calls[].function.arguments` 是否为合法 JSON，不修改已下发字节与 HTTP 状态码，发现截断时将该请求记为 `upstream_aborted` 并输出 `WARN` 归类日志，便于排查 Agent 断尾问题。
+- **运行日志「错误与警告汇总」面板升级**：支持按时间窗口（近 1 小时 / 今日 / 全部缓冲）和错误类型（`12153 / 会话吊销`、`11140 / 账号封禁`、`6004 / 额度撞线`、`工具调用被剪断`、`429 / 上游限流`、`401 / 凭证失效`、`5xx / 上游异常`）优先级聚合，提供样本预览、一键筛选与「标为已读 / 隐藏已读 / 全部标为已读」（新错误到达自动重新亮起）。
+- **任务中心「补领清扫」（Python + 前端）**：新增纯领奖/接取接口 `POST /tasks/sweep`（`wb_tasks.sweep_growth_tasks`，仅 `accept` 待接取任务与 `claim` 已达标未领任务，绝不模拟行为事件，排除 `black_cat`，含单账号互斥锁），并在「一次性 / 活动福利」区块新增带串行逐号进度的「补领清扫」按钮。
+- **「每日任务」三卡布局重构与国际版账号选择器**：将 `#sectionDailyTasks` 拆分为「总控 / 国际版每日签到 / 国内版每日福利」三张独立卡片，补齐国际版今日签到进度条、失败快捷跳转胶囊及对称的「全部国际账号 (批量)」下拉选择器（与国内版各自独立选择）；错峰延时与整点错峰参数明确标注为「全局错峰」（同时作用于国际版和国内版签到）。
+- **账号列表「快捷签到」更名为「快捷补签」**：文案与悬停提示明确说明「自动跳过今日已签成功的账号，仅对未签/失败的账号补签；有勾选时只处理勾选的账号」。
+- **「签到记录」弹窗内新增手动重签**：失败的签到记录行尾提供「重签」按钮，弹窗顶栏提供「手动重签」（选中单号时）或「重签失败项 (N)」（全部账号视图下按去重失败项串行重签），完成后自动刷新弹窗流水、今日活动状态与账号表。
+- **WorkBuddy 自动化任务与快捷补签补齐串行逐号进度**：`一键国际版补签`、`一键国内版补签`、账号列表 `快捷补签`（预先排除今日已签号并保留随机延时）、`猫猫旅行`、`连登管家与抽奖`、`夜猫子任务` 与 `一键完成一次性任务` 批量执行时均改为串行逐号调用并实时更新按钮进度（`done/total`）；`一键完成一次性任务` 按号实时追加日志到日志框；`一键执行每日任务` 显示步骤进度。
+- **待办**：CodeArts / 小浣熊页面的批量按钮（刷新积分 / 签到 / 测试）后续按需补齐逐号进度。
+- **测试**：全套 406 个套件（307 Python + 99 JS）与 Go 全量测试全部通过。
+
 ## v2.8.8
 
 - **会话已吊销自动禁用（Python + Go）**：上游确认吊销会话（如 `12153` / `externalRevocation` / `refresh token revoked`）时，Python 与 Go 端同步自动置 `enabled=false`（启动加载时也会把存量已确认吊销账号归一化为停用，防止面板绿开关误导），点「重登」重新授权成功后自动恢复启用。

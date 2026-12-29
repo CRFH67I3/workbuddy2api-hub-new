@@ -2581,7 +2581,19 @@ UPSTREAM_DEFAULTS = {
     "body_timeout_by_model_effort": {},
     "device_token": "",
     "device_token_file": "",
+    "device_token_intl": False,
+    "client_platform": "",
 }
+
+
+def normalize_client_platform(value):
+    """Normalize upstream.client_platform ('', 'windows'/'default' -> '', 'linux' -> 'linux')."""
+    raw = str(value or "").strip().lower()
+    if raw in ("", "default", "windows", "win32"):
+        return ""
+    if raw == "linux":
+        return "linux"
+    return ""
 
 
 def _clean_timeout_map(raw):
@@ -2640,6 +2652,20 @@ def validate_upstream_patch(raw):
             if not isinstance(value, str):
                 raise ValueError("%s must be a string" % key)
             out[key] = value.strip()
+        elif key == "device_token_intl":
+            if not isinstance(value, bool):
+                raise ValueError("%s must be a boolean" % key)
+            out[key] = value
+        elif key == "client_platform":
+            if not isinstance(value, str):
+                raise ValueError("%s must be a string" % key)
+            norm = value.strip().lower()
+            if norm in ("", "default", "windows", "win32"):
+                out[key] = ""
+            elif norm == "linux":
+                out[key] = "linux"
+            else:
+                raise ValueError("%s must be '' or 'linux'" % key)
         else:
             raise ValueError("unknown upstream setting %r" % key)
     return out
@@ -2659,6 +2685,10 @@ def upstream_config(accounts_dir):
         elif key in ("body_timeout_by_effort", "body_timeout_by_model",
                      "body_timeout_by_model_effort"):
             out[key] = _clean_timeout_map(value)
+        elif key == "device_token_intl":
+            out[key] = value if isinstance(value, bool) else default
+        elif key == "client_platform":
+            out[key] = normalize_client_platform(value) if isinstance(value, str) else default
         else:
             out[key] = value.strip() if isinstance(value, str) else default
     return out
@@ -3372,6 +3402,105 @@ def set_auto_switch_products(accounts_dir, products):
         data["auto_switch_products"] = clean
         save(accounts_dir, data)
     return clean
+
+
+DEFAULT_LOGIN_PRODUCTS_KEY = "default_login_products"
+LOGIN_WARMUP_MINUTES_KEY = "login_warmup_minutes"
+LOGIN_WARMUP_MINUTES_MAX = 10080
+DEFAULT_LOGIN_REALMS = ("cn", "intl")
+DEFAULT_LOGIN_PRODUCT_FALLBACK = "workbuddy"
+
+
+def default_login_products(accounts_dir):
+    """Per-realm default outbound identity for newly added accounts.
+
+    Defaults to ``workbuddy`` for both ``cn`` and ``intl`` so existing
+    installations keep identical behaviour until an operator opts in.
+    """
+    raw = load(accounts_dir).get(DEFAULT_LOGIN_PRODUCTS_KEY)
+    out = {realm: DEFAULT_LOGIN_PRODUCT_FALLBACK for realm in DEFAULT_LOGIN_REALMS}
+    if isinstance(raw, dict):
+        for realm in DEFAULT_LOGIN_REALMS:
+            val = raw.get(realm)
+            if isinstance(val, str) and val in AUTO_SWITCH_PRODUCTS:
+                out[realm] = val
+    return out
+
+
+def default_login_product(accounts_dir, realm):
+    """Default outbound identity for a single realm (``cn`` / ``intl``)."""
+    key = str(realm or "").strip().lower()
+    if key not in DEFAULT_LOGIN_REALMS:
+        return DEFAULT_LOGIN_PRODUCT_FALLBACK
+    return default_login_products(accounts_dir)[key]
+
+
+def set_default_login_products(accounts_dir, products):
+    """Persist per-realm default outbound identities for new accounts.
+
+    Accepts a partial or complete ``{"cn": ..., "intl": ...}`` dict; rejects
+    unknown realms or product ids with ValueError so the API returns 400.
+    """
+    if not isinstance(products, dict):
+        raise ValueError("default_login_products must be an object")
+    patch = {}
+    for realm, val in products.items():
+        if not isinstance(realm, str) or realm not in DEFAULT_LOGIN_REALMS:
+            raise ValueError("unknown default_login_products realm: %r" % (realm,))
+        if not isinstance(val, str) or val not in AUTO_SWITCH_PRODUCTS:
+            raise ValueError("unknown default_login_products product: %r" % (val,))
+        patch[realm] = val
+    with _lock:
+        data = load(accounts_dir)
+        merged = {realm: DEFAULT_LOGIN_PRODUCT_FALLBACK for realm in DEFAULT_LOGIN_REALMS}
+        existing = data.get(DEFAULT_LOGIN_PRODUCTS_KEY)
+        if isinstance(existing, dict):
+            for realm in DEFAULT_LOGIN_REALMS:
+                cur = existing.get(realm)
+                if isinstance(cur, str) and cur in AUTO_SWITCH_PRODUCTS:
+                    merged[realm] = cur
+        merged.update(patch)
+        data[DEFAULT_LOGIN_PRODUCTS_KEY] = merged
+        save(accounts_dir, data)
+    return dict(merged)
+
+
+def login_warmup_minutes(accounts_dir):
+    """Duration (minutes) newly authorized accounts stay deprioritized behind mature accounts.
+
+    Defaults to ``0`` (disabled) so existing installations keep identical
+    behaviour until an operator opts in.
+    """
+    raw = load(accounts_dir).get(LOGIN_WARMUP_MINUTES_KEY)
+    if isinstance(raw, bool) or raw is None:
+        return 0
+    try:
+        if isinstance(raw, float) and not raw.is_integer():
+            return 0
+        val = int(raw)
+    except (TypeError, ValueError):
+        return 0
+    if val < 0:
+        return 0
+    return min(val, LOGIN_WARMUP_MINUTES_MAX)
+
+
+def set_login_warmup_minutes(accounts_dir, minutes):
+    """Persist the login warm-up deprioritization duration in minutes (0..10080)."""
+    if isinstance(minutes, bool) or minutes is None:
+        raise ValueError("login_warmup_minutes must be an integer between 0 and %d" % LOGIN_WARMUP_MINUTES_MAX)
+    if isinstance(minutes, float) and not minutes.is_integer():
+        raise ValueError("login_warmup_minutes must be an integer between 0 and %d" % LOGIN_WARMUP_MINUTES_MAX)
+    if not isinstance(minutes, (int, float)):
+        raise ValueError("login_warmup_minutes must be an integer between 0 and %d" % LOGIN_WARMUP_MINUTES_MAX)
+    val = int(minutes)
+    if val < 0 or val > LOGIN_WARMUP_MINUTES_MAX:
+        raise ValueError("login_warmup_minutes must be between 0 and %d" % LOGIN_WARMUP_MINUTES_MAX)
+    with _lock:
+        data = load(accounts_dir)
+        data[LOGIN_WARMUP_MINUTES_KEY] = val
+        save(accounts_dir, data)
+    return val
 
 
 #: X-Private-Data is the official client's "may this conversation train the
@@ -4786,6 +4915,63 @@ def set_quota_scan_models(accounts_dir, models):
 
 
 _SLOT_ID_RE = re.compile(r"^slot-(\d+)$")
+PROXY_TEMPLATE_PLACEHOLDERS = ("{uid}", "{session}")
+
+
+def sticky_session_token(seed):
+    """Derive a deterministic 12-char lowercase hex session token.
+
+    Shared contract with Go gateway (diskResolveProxyTemplate):
+    sha256("wb-sticky:" + seed)[:12]. Lowercase alphanumeric hex avoids
+    delimiter collisions ('-', '_', '.') on commercial residential proxy pools
+    and never leaks raw account UIDs to third-party proxy vendors.
+    """
+    raw = str(seed or "").strip() or "probe"
+    return hashlib.sha256(("wb-sticky:" + raw).encode("utf-8")).hexdigest()[:12]
+
+
+def _split_proxy_userinfo(url):
+    text = str(url or "").strip()
+    scheme_end = text.find("://")
+    if scheme_end < 0:
+        return None
+    rest = text[scheme_end + 3:]
+    slash = rest.find("/")
+    authority = rest[:slash] if slash >= 0 else rest
+    at = authority.rfind("@")
+    if at < 0:
+        return None
+    return text[:scheme_end + 3], authority[:at], rest[at:]
+
+
+def is_proxy_template(url):
+    """Whether a proxy URL carries {uid} or {session} in its userinfo."""
+    parts = _split_proxy_userinfo(url)
+    if not parts:
+        return False
+    userinfo = parts[1]
+    return any(ph in userinfo for ph in PROXY_TEMPLATE_PLACEHOLDERS)
+
+
+def resolve_proxy_url(url, uid="", session_seed=""):
+    """Expand {uid}/{session} inside proxy userinfo; return static URLs unchanged.
+
+    Placeholders are expanded ONLY in the userinfo segment (before '@') so a
+    template can never mutate scheme, host, or port.
+    """
+    raw = str(url or "").strip()
+    parts = _split_proxy_userinfo(raw)
+    if not parts:
+        return raw
+    prefix, userinfo, suffix = parts
+    if not any(ph in userinfo for ph in PROXY_TEMPLATE_PLACEHOLDERS):
+        return raw
+    seed = str(uid or "").strip() or str(session_seed or "").strip() or "probe"
+    token = sticky_session_token(seed)
+    resolved_user = userinfo
+    for ph in PROXY_TEMPLATE_PLACEHOLDERS:
+        resolved_user = resolved_user.replace(ph, token)
+    return prefix + resolved_user + suffix
 
 
 def normalize_proxy_url(url):
@@ -4831,11 +5017,24 @@ def _clean_slot_entry(entry, fallback_id=None):
         probed_at = int(entry.get("probed_at") or 0)
     except (TypeError, ValueError):
         probed_at = 0
+    raw_max = entry.get("max_accounts")
+    max_accounts = 0
+    if raw_max is not None and not isinstance(raw_max, bool):
+        try:
+            if isinstance(raw_max, float) and not raw_max.is_integer():
+                raise ValueError("not an integer")
+            parsed_max = (int(raw_max.strip())
+                          if isinstance(raw_max, str) else int(raw_max))
+            if parsed_max > 0:
+                max_accounts = min(parsed_max, 10000)
+        except (TypeError, ValueError):
+            max_accounts = 0
     return {
         "id": slot_id,
         "name": str(entry.get("name") or "").strip(),
         "url": url,
         "enabled": entry.get("enabled", True) is not False,
+        "max_accounts": max_accounts,
         "ip": str(entry.get("ip") or "").strip(),
         "country": str(entry.get("country") or "").strip(),
         "country_code": str(entry.get("country_code") or "").strip().upper(),
@@ -5327,5 +5526,194 @@ def set_token_keepalive(accounts_dir, value):
     with _lock:
         data = load(accounts_dir)
         data[TOKEN_KEEPALIVE_KEY] = dict(clean)
+        save(accounts_dir, data)
+    return clean
+
+
+#: Official desktop SessionPresenceService settings (/v2/plugin/auth/sessions/report
+#: and /heartbeat). Default disabled so existing installs make zero extra calls.
+SESSION_HEARTBEAT_KEY = "session_heartbeat"
+SESSION_HEARTBEAT_MIN_INTERVAL = 30
+SESSION_HEARTBEAT_MAX_INTERVAL = 3600
+SESSION_HEARTBEAT_DEFAULTS = {
+    "enabled": False,
+    "interval_seconds": 300,
+    "cn_only": True,
+}
+SESSION_HEARTBEAT_FIELDS = frozenset(SESSION_HEARTBEAT_DEFAULTS)
+
+
+def _session_heartbeat_interval_ok(value):
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return None
+    number = float(value)
+    if (not math.isfinite(number) or not number.is_integer()
+            or not SESSION_HEARTBEAT_MIN_INTERVAL <= number <= SESSION_HEARTBEAT_MAX_INTERVAL):
+        return None
+    return int(number)
+
+
+def session_heartbeat_config(accounts_dir):
+    """Normalized session_heartbeat settings with per-field fallback to defaults."""
+    raw = load(accounts_dir).get(SESSION_HEARTBEAT_KEY) if accounts_dir else None
+    if not isinstance(raw, dict):
+        raw = {}
+    out = dict(SESSION_HEARTBEAT_DEFAULTS)
+    if isinstance(raw.get("enabled"), bool):
+        out["enabled"] = raw["enabled"]
+    if isinstance(raw.get("cn_only"), bool):
+        out["cn_only"] = raw["cn_only"]
+    interval = _session_heartbeat_interval_ok(raw.get("interval_seconds"))
+    if interval is not None:
+        out["interval_seconds"] = interval
+    return out
+
+
+def validate_session_heartbeat_patch(value):
+    if not isinstance(value, dict):
+        raise ValueError("session_heartbeat 必须是 JSON 对象")
+    unknown = sorted(str(k) for k in value.keys() if k not in SESSION_HEARTBEAT_FIELDS)
+    if unknown:
+        raise ValueError("不支持的会话心跳设置项: %s" % ", ".join(unknown))
+    out = {}
+    if "enabled" in value:
+        if not isinstance(value["enabled"], bool):
+            raise ValueError("enabled 必须是 true 或 false")
+        out["enabled"] = value["enabled"]
+    if "cn_only" in value:
+        if not isinstance(value["cn_only"], bool):
+            raise ValueError("cn_only 必须是 true 或 false")
+        out["cn_only"] = value["cn_only"]
+    if "interval_seconds" in value:
+        interval = _session_heartbeat_interval_ok(value["interval_seconds"])
+        if interval is None:
+            raise ValueError("interval_seconds 必须是 %d~%d 的整数（秒）"
+                             % (SESSION_HEARTBEAT_MIN_INTERVAL, SESSION_HEARTBEAT_MAX_INTERVAL))
+        out["interval_seconds"] = interval
+    return out
+
+
+def set_session_heartbeat_config(accounts_dir, value):
+    """Validate and atomically merge a session_heartbeat patch."""
+    patch = validate_session_heartbeat_patch(value)
+    clean = session_heartbeat_config(accounts_dir)
+    clean.update(patch)
+    with _lock:
+        data = load(accounts_dir)
+        data[SESSION_HEARTBEAT_KEY] = dict(clean)
+        save(accounts_dir, data)
+    return clean
+
+
+#: Optional Windows local official Turing SDK auto-feeder (default OFF).
+DEVICE_TOKEN_FEEDER_KEY = "device_token_feeder"
+DEVICE_TOKEN_FEEDER_MIN_INTERVAL = 60
+DEVICE_TOKEN_FEEDER_MAX_INTERVAL = 1800
+DEVICE_TOKEN_FEEDER_MIN_TTL = 120
+DEVICE_TOKEN_FEEDER_MAX_TTL = 86400
+DEVICE_TOKEN_FEEDER_CLIENTS = ("workbuddy", "cli", "vscode")
+DEVICE_TOKEN_FEEDER_DEFAULTS = {
+    "enabled": False,
+    "interval_seconds": 240,
+    "ttl_seconds": 900,
+    "sdk_dir": "",
+    "client": "workbuddy",
+}
+DEVICE_TOKEN_FEEDER_FIELDS = frozenset(DEVICE_TOKEN_FEEDER_DEFAULTS)
+
+
+def _feeder_int_in_range(value, lo, hi):
+    if isinstance(value, bool) or not isinstance(value, int):
+        return None
+    if not lo <= value <= hi:
+        return None
+    return value
+
+
+def device_token_feeder_config(accounts_dir):
+    """Normalized device_token_feeder settings with safe per-field fallbacks."""
+    raw = load(accounts_dir).get(DEVICE_TOKEN_FEEDER_KEY) if accounts_dir else None
+    if not isinstance(raw, dict):
+        raw = {}
+    out = dict(DEVICE_TOKEN_FEEDER_DEFAULTS)
+    if isinstance(raw.get("enabled"), bool):
+        out["enabled"] = raw["enabled"]
+    interval = _feeder_int_in_range(
+        raw.get("interval_seconds"),
+        DEVICE_TOKEN_FEEDER_MIN_INTERVAL,
+        DEVICE_TOKEN_FEEDER_MAX_INTERVAL,
+    )
+    if interval is not None:
+        out["interval_seconds"] = interval
+    ttl = _feeder_int_in_range(
+        raw.get("ttl_seconds"),
+        DEVICE_TOKEN_FEEDER_MIN_TTL,
+        DEVICE_TOKEN_FEEDER_MAX_TTL,
+    )
+    if ttl is not None:
+        out["ttl_seconds"] = ttl
+    if isinstance(raw.get("sdk_dir"), str):
+        out["sdk_dir"] = raw["sdk_dir"].strip()
+    if isinstance(raw.get("client"), str):
+        client = raw["client"].strip().lower()
+        if client in DEVICE_TOKEN_FEEDER_CLIENTS:
+            out["client"] = client
+    return out
+
+
+def validate_device_token_feeder_patch(raw):
+    """Strict validation for a device_token_feeder settings patch."""
+    if not isinstance(raw, dict):
+        raise ValueError("device_token_feeder 必须是 JSON 对象")
+    unknown = sorted(str(k) for k in raw.keys() if k not in DEVICE_TOKEN_FEEDER_FIELDS)
+    if unknown:
+        raise ValueError("不支持的自动供给器设置项: %s" % ", ".join(unknown))
+    out = {}
+    if "enabled" in raw:
+        if not isinstance(raw["enabled"], bool):
+            raise ValueError("enabled 必须是 true 或 false")
+        out["enabled"] = raw["enabled"]
+    if "interval_seconds" in raw:
+        interval = _feeder_int_in_range(
+            raw["interval_seconds"],
+            DEVICE_TOKEN_FEEDER_MIN_INTERVAL,
+            DEVICE_TOKEN_FEEDER_MAX_INTERVAL,
+        )
+        if interval is None:
+            raise ValueError("interval_seconds 必须是 %d~%d 的整数（秒）"
+                             % (DEVICE_TOKEN_FEEDER_MIN_INTERVAL, DEVICE_TOKEN_FEEDER_MAX_INTERVAL))
+        out["interval_seconds"] = interval
+    if "ttl_seconds" in raw:
+        ttl = _feeder_int_in_range(
+            raw["ttl_seconds"],
+            DEVICE_TOKEN_FEEDER_MIN_TTL,
+            DEVICE_TOKEN_FEEDER_MAX_TTL,
+        )
+        if ttl is None:
+            raise ValueError("ttl_seconds 必须是 %d~%d 的整数（秒）"
+                             % (DEVICE_TOKEN_FEEDER_MIN_TTL, DEVICE_TOKEN_FEEDER_MAX_TTL))
+        out["ttl_seconds"] = ttl
+    if "sdk_dir" in raw:
+        if not isinstance(raw["sdk_dir"], str):
+            raise ValueError("sdk_dir 必须是字符串")
+        out["sdk_dir"] = raw["sdk_dir"].strip()
+    if "client" in raw:
+        if not isinstance(raw["client"], str):
+            raise ValueError("client 必须是字符串")
+        client = raw["client"].strip().lower()
+        if client not in DEVICE_TOKEN_FEEDER_CLIENTS:
+            raise ValueError("client 必须是 workbuddy、cli 或 vscode")
+        out["client"] = client
+    return out
+
+
+def set_device_token_feeder_config(accounts_dir, value):
+    """Validate and atomically merge a device_token_feeder patch."""
+    patch = validate_device_token_feeder_patch(value)
+    clean = device_token_feeder_config(accounts_dir)
+    clean.update(patch)
+    with _lock:
+        data = load(accounts_dir)
+        data[DEVICE_TOKEN_FEEDER_KEY] = dict(clean)
         save(accounts_dir, data)
     return clean

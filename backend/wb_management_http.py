@@ -859,7 +859,17 @@ class ManagementRoutes:
         if not self._authorized():
             return
         state = (query.get("state") or [""])[0]
-        return self._json_panel(200, app.POOL.poll_login(state))
+        extra_bound = 0
+        if app.POOL is not None:
+            key = str(state or "").strip()
+            with app.POOL._lock:
+                info = app.POOL.logins.get(key) if isinstance(app.POOL.logins, dict) else None
+                slot_id = str(info.get("proxy_slot") or "").strip() if isinstance(info, dict) else ""
+            if slot_id:
+                extra_bound = wb_management_accounts._external_slot_bound_count(app, slot_id)
+        result = (app.POOL.poll_login(state, extra_bound=extra_bound)
+                  if extra_bound > 0 else app.POOL.poll_login(state))
+        return self._json_panel(200, result)
 
     def _get_usage_analytics(self, query):
         if not self._authorized():
@@ -1043,8 +1053,26 @@ class ManagementRoutes:
         self.end_headers()
         self.wfile.write(payload)
 
+    def _route_device_token_get(self):
+        return wb_management_settings.device_token_get(app, self)
+
+    def _route_device_token_account_get(self, uid):
+        return wb_management_settings.device_token_account_get(app, self, uid)
+
+    def _route_device_token_put(self, uid=""):
+        return wb_management_settings.device_token_put(app, self, uid=uid)
+
+    def _route_device_token_delete(self, uid="", clear_all=False):
+        return wb_management_settings.device_token_delete(app, self, uid=uid, clear_all=clear_all)
+
     def _route_device_token_reload(self):
         return wb_management_settings.device_token_reload(app, self)
+
+    def _route_device_token_feeder_detect(self):
+        return wb_management_settings.device_token_feeder_detect(app, self)
+
+    def _route_device_token_feeder_refresh(self):
+        return wb_management_settings.device_token_feeder_refresh(app, self)
 
     def _handle_settings_save(self):
         """Persist panel-managed settings cleanly, refusing writes to corrupt settings.json."""
@@ -1355,6 +1383,10 @@ class ManagementRoutes:
         result = wb_management_tasks.tasks_run(app, payload)
         return self._json_panel(200, result)
 
+    def _route_tasks_sweep(self, payload):
+        result = wb_management_tasks.tasks_sweep(app, payload)
+        return self._json_panel(200, result)
+
     def _route_tasks_night(self, payload):
         result = wb_management_tasks.tasks_night(app, payload)
         return self._json_panel(200, result)
@@ -1569,6 +1601,13 @@ class ManagementRoutes:
 
     def _route_accounts_sync_profile(self, payload):
         result = wb_management_accounts.accounts_sync_profile(app, payload)
+        return self._json_panel(200, result)
+
+    def _route_accounts_session_probe(self, payload):
+        try:
+            result = wb_management_accounts.accounts_session_probe(app, payload)
+        except wb_management_accounts.AccountRequestError as exc:
+            return self._error(*exc.args)
         return self._json_panel(200, result)
 
     def _route_accounts_test(self, payload):

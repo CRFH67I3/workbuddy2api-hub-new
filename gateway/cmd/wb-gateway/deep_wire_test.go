@@ -105,6 +105,22 @@ func TestDeepWire(t *testing.T) {
 				t.Fatalf("desktop_compat expected cache_retention=long, got %v", obj["cache_retention"])
 			}
 		}
+		if profile == "" || profile == "cli" || profile == "desktop_compat" {
+			if obj["cache_retention"] != "long" {
+				t.Fatalf("%s expected cache_retention=long, got %v", profile, obj["cache_retention"])
+			}
+			ev := chatMap(obj["extra_vars"])
+			if ev == nil || ev["initiator"] != "user" || ev["interactionType"] != "chat" {
+				t.Fatalf("%s missing extra_vars: %v", profile, obj["extra_vars"])
+			}
+			var hm map[string]any
+			if err := json.Unmarshal([]byte(chatString(ev["harnessMetadata"])), &hm); err != nil {
+				t.Fatalf("%s bad harnessMetadata JSON: %v", profile, err)
+			}
+			if hm["schemaVersion"] != float64(1) || hm["contextWindowId"] == "" {
+				t.Fatalf("%s bad harnessMetadata fields: %v", profile, hm)
+			}
+		}
 	}
 }
 
@@ -118,7 +134,7 @@ func TestDiskIdentityCLIAndStainlessHeaders(t *testing.T) {
 	if !ok || profile != "cli" {
 		t.Fatalf("diskIdentity cli failed: ok=%v profile=%s", ok, profile)
 	}
-	if h["X-IDE-Version"] != "2.191.9" || h["User-Agent"] != "CLI/2.191.9 CodeBuddy/2.191.9" {
+	if h["X-IDE-Version"] != "2.192.0" || h["User-Agent"] != "CLI/2.192.0 CodeBuddy/2.192.0" {
 		t.Fatalf("unexpected CLI version headers: %v", h)
 	}
 	want := map[string]string{
@@ -162,7 +178,66 @@ func TestDiskIdentityCLIAndStainlessHeaders(t *testing.T) {
 	t.Setenv("WB_IDENTITY_OS", "MacOS")
 	docIntl := diskCredential{UID: "u2", AccessToken: "sk-test-token", Realm: "intl"}
 	_, _, h4, _, ok4 := diskIdentity(docIntl, diskAccountDetails{Product: "workbuddy"}, &diskAccountOptions{})
-	if !ok4 || h4["X-IDE-Version"] != "5.13.4" || h4["User-Agent"] != "WorkBuddy/5.13.4 workbuddy-ai/5.13.4 CLI/2.185.0" || h4["X-Client-Platform"] != "macos" {
+	if !ok4 || h4["X-IDE-Version"] != "5.13.4" || h4["User-Agent"] != "WorkBuddy/5.13.4 WorkBuddy/5.13.4 CLI/2.185.0" || h4["X-Client-Platform"] != "macos" {
 		t.Fatalf("unexpected Intl desktop version/platform headers: %v", h4)
+	}
+	if h4["X-Client-Product"] != "workbuddy-ai" {
+		t.Fatalf("unexpected Intl X-Client-Product: %v", h4["X-Client-Product"])
+	}
+	if h3["X-Auth-Method"] != "bearer" {
+		t.Fatalf("desktop_compat expected X-Auth-Method=bearer, got %q", h3["X-Auth-Method"])
+	}
+	if h3["X-Userinfo"] == "" {
+		t.Fatalf("desktop_compat expected X-Userinfo header")
+	}
+	_, _, hAPI, _, okAPI := diskIdentity(diskCredential{UID: "u3", AccessToken: "ck_test.secret", Realm: "cn"}, diskAccountDetails{Product: "workbuddy"}, optsCompat)
+	if !okAPI || hAPI["X-Auth-Method"] != "api_key" || hAPI["X-Userinfo"] != "" {
+		t.Fatalf("desktop_compat api_key headers mismatch: %v", hAPI)
+	}
+}
+
+func TestDeepReasoningRequestedAndWireCaseInsensitive(t *testing.T) {
+	if deepReasoningRequested(map[string]any{"reasoning_effort": "none"}) {
+		t.Fatal("reasoning_effort=none must not request reasoning_summary")
+	}
+	if deepReasoningRequested(map[string]any{"reasoning_effort": ""}) {
+		t.Fatal("empty reasoning_effort must not request reasoning_summary")
+	}
+	if deepReasoningRequested(map[string]any{"thinking": map[string]any{"type": "disabled"}, "reasoning_effort": "high"}) {
+		t.Fatal("thinking.type=disabled must disable reasoning_summary")
+	}
+	if !deepReasoningRequested(map[string]any{"reasoning_effort": "high"}) {
+		t.Fatal("reasoning_effort=high should request reasoning_summary")
+	}
+	plan, err := deepProtocol("chat", map[string]any{
+		"messages":         []any{map[string]any{"role": "user", "content": "hi"}},
+		"reasoning_effort": "none",
+	}, "demo", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	base := map[string]string{"x-ide-version": "9.9.9", "x-conversation-id": "conv-lower"}
+	if err := prepareDeepWire(&plan, base, "cli", "demo", ""); err != nil {
+		t.Fatal(err)
+	}
+	var out map[string]any
+	zr, err := gzip.NewReader(bytes.NewReader(plan.Upstream.Body))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer zr.Close()
+	if err := json.NewDecoder(zr).Decode(&out); err != nil {
+		t.Fatal(err)
+	}
+	if _, has := out["reasoning_summary"]; has {
+		t.Fatalf("unexpected reasoning_summary injected when disabled: %v", out["reasoning_summary"])
+	}
+	ev, _ := out["extra_vars"].(map[string]any)
+	hmStr, _ := ev["harnessMetadata"].(string)
+	if !strings.Contains(hmStr, `"harnessVersion":"9.9.9"`) {
+		t.Fatalf("expected dynamic x-ide-version 9.9.9 in harnessMetadata, got %s", hmStr)
+	}
+	if !strings.Contains(hmStr, deepContextWindowID("conv-lower")) {
+		t.Fatalf("expected lowercase x-conversation-id seed in harnessMetadata, got %s", hmStr)
 	}
 }

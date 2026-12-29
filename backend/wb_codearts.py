@@ -209,10 +209,11 @@ _LOCK = threading.RLock()
 # ---------------------------------------------------------------------------
 
 class CodeArtsError(Exception):
-    def __init__(self, message, status=None, code=None):
+    def __init__(self, message, status=None, code=None, reset_at=None):
         super(CodeArtsError, self).__init__(message)
         self.status = status
         self.code = code
+        self.reset_at = reset_at
 
 
 class CodeArtsUnavailable(CodeArtsError):
@@ -243,6 +244,10 @@ class CodeArtsAuthError(CodeArtsError):
 
 class CodeArtsBadRequest(CodeArtsError):
     pass
+
+
+class CodeArtsSlotFullError(CodeArtsBadRequest):
+    """Raised when binding or enabling a CodeArts account exceeds slot max_accounts."""
 
 
 class CodeArtsNotFound(CodeArtsError):
@@ -637,6 +642,7 @@ class CodeArtsAccount(object):
         # disabled（操作员手动停用）是两个独立状态，刷新/重新授权成功即自动清除。
         self.needs_relogin = False
         self.auth_err_count = 0
+        self.credit_exhausted_streak = 0
         self.cool_until = 0.0
         self.err_count = 0
         self.last_error = ""
@@ -748,7 +754,8 @@ class CodeArtsAccount(object):
         if not self.manual_disabled:
             self.disabled = False
             self.disabled_reason = ""
-            self.last_error = ""
+            if self.cool_until <= time.time():
+                self.last_error = ""
 
     # ---- 状态快照 ----
     def view(self):
@@ -917,6 +924,7 @@ class CodeArtsPool(object):
                     ("manual", "手动", "停用", "disabled by operator"))
             acct.needs_relogin = bool(entry.get("needs_relogin"))
             acct.auth_err_count = int(entry.get("auth_err_count") or 0)
+            acct.credit_exhausted_streak = int(entry.get("credit_exhausted_streak") or 0)
             acct.note = str(entry.get("note") or "")[:200]
             acct.tasks_enabled = bool(entry.get("tasks_enabled", True))
             if isinstance(entry.get("checkin"), dict):
@@ -972,6 +980,7 @@ class CodeArtsPool(object):
                     "manual_disabled": bool(acct.manual_disabled),
                     "needs_relogin": bool(acct.needs_relogin),
                     "auth_err_count": acct.auth_err_count,
+                    "credit_exhausted_streak": int(getattr(acct, "credit_exhausted_streak", 0) or 0),
                     "reason": acct.disabled_reason,
                     "last_error": acct.last_error,
                     "checkin": acct.checkin,
@@ -1016,7 +1025,10 @@ class CodeArtsPool(object):
         with self._lock:
             for acct in self.accounts:
                 slot = by_id.get(acct.proxy_slot)
-                acct.proxy = slot["url"] if slot else ""
+                acct.proxy = (
+                    wb_settings.resolve_proxy_url(slot["url"], uid=acct.uid)
+                    if slot else ""
+                )
 
     def stats(self):
         now = time.time()
@@ -1080,6 +1092,7 @@ class CodeArtsPool(object):
                     existing.last_error = ""
                     existing.err_count = 0
                     existing.cool_until = 0
+                    existing.credit_exhausted_streak = 0
                 existing.models_fetched_at = 0
     
             # Phase 3: brief pool._lock to ensure existing is still in the slot.
@@ -1113,6 +1126,7 @@ class CodeArtsPool(object):
         acct.last_error = ""
         acct.err_count = 0
         acct.cool_until = 0
+        acct.credit_exhausted_streak = 0
         self.save_state()
         return True
 
@@ -1133,6 +1147,7 @@ class CodeArtsPool(object):
             return False
         acct.cool_until = 0
         acct.err_count = 0
+        acct.credit_exhausted_streak = 0
         self.save_state()
         return True
 
@@ -1237,9 +1252,11 @@ class CodeArtsPool(object):
 
     def note_success(self, acct):
         if (acct.err_count or acct.cool_until or acct.last_error
-                or acct.auth_err_count):
+                or acct.auth_err_count
+                or getattr(acct, "credit_exhausted_streak", 0)):
             acct.err_count = 0
             acct.auth_err_count = 0
+            acct.credit_exhausted_streak = 0
             acct.cool_until = 0
             acct.last_error = ""
             self.save_state()
@@ -1268,8 +1285,10 @@ class CodeArtsPool(object):
         self.save_state()
 
     def note_error(self, acct, message, soft=False, terminal=False,
-                   cooldown=None):
+                   cooldown=None, credit_exhausted=False):
         acct.last_error = str(message or "")[:200]
+        if not credit_exhausted:
+            acct.credit_exhausted_streak = 0
         if terminal:
             acct.disabled = True
             acct.disabled_reason = acct.last_error
@@ -1484,6 +1503,24 @@ def _is_dpop_error_text(lowered):
         word in lowered for word in ("nonce", "signature", "thumbprint", "invalid", "proof"))
 
 
+def _is_refresh_rejected_text(lowered, include_client_id=False):
+    markers = (
+        "invalid_grant",
+        "expiredrefreshtoken",
+        "has been used",
+        "refresh token revoked",
+        "refresh token expired",
+        "refresh_token revoked",
+        "refresh_token expired",
+        "refresh code has expired",
+        "invalid refresh token",
+        "invalid_refresh_token",
+    )
+    if include_client_id:
+        markers = markers + ("invalid client id",)
+    return any(marker in lowered for marker in markers)
+
+
 def refresh_token_for(auth, timeout=30.0, proxy=""):
     jwk = auth.get("dpop_private_key")
     if not isinstance(jwk, dict) or not jwk.get("d"):
@@ -1519,9 +1556,7 @@ def refresh_token_for(auth, timeout=30.0, proxy=""):
                 % message[:160]) from exc
         # 只认明确的凭证失效短语；不裸匹配 "refresh token" 子串（避免把提到 refresh token
         # 的限流/权限/DPoP 错误误杀成 needs_relogin）。HTTP 403 若带明确 invalid_grant 也会在此命中。
-        if ("invalid_grant" in lowered or "expiredrefreshtoken" in lowered
-                or "has been used" in lowered or "refresh token revoked" in lowered
-                or "refresh token expired" in lowered or "refresh_token revoked" in lowered):
+        if _is_refresh_rejected_text(lowered):
             raise CodeArtsAuthError(
                 "refresh_token 已失效或被拒，需要重新登录：%s" % message,
                 status=getattr(exc, "status", None)) from exc
@@ -1533,9 +1568,7 @@ def refresh_token_for(auth, timeout=30.0, proxy=""):
         lowered = message.lower()
         if _is_dpop_error_text(lowered):
             raise CodeArtsDPoPError("DPoP 校验失败（非 refresh_token 失效）：%s" % message) from exc
-        if ("invalid_grant" in lowered or "expiredrefreshtoken" in lowered
-                or "invalid client id" in lowered
-                or "has been used" in lowered):
+        if _is_refresh_rejected_text(lowered, include_client_id=True):
             raise CodeArtsAuthError(
                 "refresh_token 已失效或被拒，需要重新登录：%s" % message,
                 status=exc.status)
@@ -2742,7 +2775,9 @@ def _is_credit_exhausted_message(message):
     rotates instead of retrying the same zero-credit account forever.
     """
     text = str(message or "").lower()
-    return ("积分已耗尽" in text
+    return ("tm.00001050" in text
+            or "credit_exhausted" in text
+            or "积分已耗尽" in text
             or "积分不足" in text
             or "credit exhausted" in text
             or "credits exhausted" in text
@@ -3259,6 +3294,8 @@ def open_chat(config, body, session_key=None, allowed_accounts=None):
     exclude = set()
     last_error = None
     server_retries = 0
+    credit_exhausted_hits = 0
+    credit_exhausted_probe_cap = 4
     attempts = max(2, len(pool.accounts) + 1)
     wait_started = time.time()
     wait_deadline = wait_started + _busy_wait_seconds(config)
@@ -3348,9 +3385,23 @@ def open_chat(config, body, session_key=None, allowed_accounts=None):
                 continue
             soft = (exc.status == 429 or "429" in str(exc.code or ""))
             if exc.code == "CREDIT_EXHAUSTED":
-                cooldown = pool.config.get(
+                base = float(pool.config.get(
                     "credit_cooldown_seconds",
-                    DEFAULTS["credit_cooldown_seconds"])
+                    DEFAULTS["credit_cooldown_seconds"]))
+                streak = min(int(getattr(acct, "credit_exhausted_streak", 0) or 0) + 1, 6)
+                acct.credit_exhausted_streak = streak
+                cap = max(base, 3600.0)
+                cooldown = min(cap, base * (2 ** (streak - 1))) if base > 0 else 0.0
+                pool.note_error(acct, str(exc), soft=True, cooldown=cooldown, credit_exhausted=True)
+                pool.release(acct)
+                exclude.add(acct.uid)
+                credit_exhausted_hits += 1
+                reset_at = acct.cool_until if acct.cool_until > time.time() else None
+                last_error = CodeArtsUpstreamError(
+                    str(exc), status=429, code="CREDIT_EXHAUSTED", reset_at=reset_at)
+                if credit_exhausted_hits >= credit_exhausted_probe_cap:
+                    break
+                continue
             else:
                 cooldown = None
             pool.note_error(acct, str(exc), soft=soft, cooldown=cooldown)
@@ -3388,21 +3439,38 @@ def open_chat(config, body, session_key=None, allowed_accounts=None):
     if last_error is not None:
         raise last_error
     reasons = []
+    credit_cooled_until = []
+    other_cooled = False
     now = time.time()
-    for acct in list(pool.accounts):
+    with pool._lock:
+        snapshot = list(pool.accounts)
+    for acct in snapshot:
+        if allowed_accounts is not None and acct.uid not in allowed_accounts:
+            continue
         if acct.disabled:
             reasons.append("%s 已停用（手动）：%s"
                            % (acct.nickname, acct.disabled_reason or "手动停用"))
         elif acct.needs_relogin:
             reasons.append("%s 需重新登录：%s"
                            % (acct.nickname, acct.last_error or "refresh_token 已失效"))
-        elif acct.cool_until > now:
-            reasons.append("%s 冷却中：%s" % (acct.nickname, acct.last_error or "稍后重试"))
         elif not acct.model_usable(model):
             # 账号是健康的，只是这个号没这个模型。单独说清楚，别和「账号全废了」
             # 混成一句话——客户端据此决定是换模型还是换配置。
             reasons.append("%s 无此模型权限：%s"
                            % (acct.nickname, acct.model_unusable_reason(model) or "该模型不可用"))
+        elif acct.cool_until > now:
+            if (int(getattr(acct, "credit_exhausted_streak", 0) or 0) > 0
+                    or _is_credit_exhausted_message(acct.last_error)):
+                credit_cooled_until.append(acct.cool_until)
+            else:
+                other_cooled = True
+            reasons.append("%s 冷却中：%s" % (acct.nickname, acct.last_error or "稍后重试"))
+    if credit_cooled_until and not other_cooled:
+        raise CodeArtsUpstreamError(
+            "没有可用的 CodeArts 账号：" + "；".join(reasons[:2]),
+            status=429,
+            code="CREDIT_EXHAUSTED",
+            reset_at=min(credit_cooled_until))
     if reasons:
         raise CodeArtsUnavailable(
             "没有可用的 CodeArts 账号：" + "；".join(reasons[:2]))
@@ -4032,8 +4100,39 @@ def configured_config(config):
     return bool(config and config.get("enabled"))
 
 
-def enable(config, uid):
-    if not pool_for(config["accounts_dir"]).enable(uid):
+def _check_slot_cap(pool, slot_id, exclude_uid="", extra_bound=0):
+    slot_id = str(slot_id or "").strip()
+    if not slot_id:
+        return
+    slot = wb_settings.find_proxy_slot(pool.accounts_dir, slot_id)
+    if not slot:
+        return
+    try:
+        max_accounts = max(0, int(slot.get("max_accounts") or 0))
+    except (TypeError, ValueError):
+        max_accounts = 0
+    if max_accounts <= 0:
+        return
+    with pool._lock:
+        bound = sum(
+            1 for a in pool.accounts
+            if a.proxy_slot == slot_id and not a.disabled and a.uid != exclude_uid
+        ) + max(0, int(extra_bound or 0))
+    if bound >= max_accounts:
+        raise CodeArtsSlotFullError(
+            "proxy slot %s is full (%d/%d enabled accounts)"
+            % (slot_id, bound, max_accounts)
+        )
+
+
+def enable(config, uid, extra_bound=0):
+    pool = pool_for(config["accounts_dir"])
+    acct = pool.get(uid)
+    if acct is None:
+        raise CodeArtsNotFound("account not found")
+    if acct.disabled and acct.proxy_slot:
+        _check_slot_cap(pool, acct.proxy_slot, exclude_uid=acct.uid, extra_bound=extra_bound)
+    if not pool.enable(uid):
         raise CodeArtsNotFound("account not found")
     invalidate_overview()
     return {"ok": True, "message": "已启用 %s" % uid}
@@ -4210,13 +4309,15 @@ def apply_proxy_slots(accounts_dir, slots=None):
     pool_for(accounts_dir).apply_proxy_slots(slots)
 
 
-def set_proxy_slot(config, uid, slot_id):
+def set_proxy_slot(config, uid, slot_id, extra_bound=0):
     """Bind one CodeArts account to a proxy slot (empty string = direct)."""
     pool = pool_for(config["accounts_dir"])
     acct = pool.get(uid)
     if acct is None:
         raise CodeArtsNotFound("account not found")
     slot_id = str(slot_id or "").strip()
+    if slot_id and slot_id != acct.proxy_slot and not acct.disabled:
+        _check_slot_cap(pool, slot_id, exclude_uid=acct.uid, extra_bound=extra_bound)
     acct.proxy_slot = slot_id
     acct.auth["proxySlot"] = slot_id
     acct.auth = save_auth(pool.accounts_dir, acct.auth)

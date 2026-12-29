@@ -180,6 +180,9 @@ func diskProviderProxy(d diskCredential, slots map[string]string) (string, bool)
 			proxy = "http://" + proxy
 		}
 	}
+	if proxy != "" {
+		proxy = diskResolveProxyTemplate(proxy, d.UID)
+	}
 	return proxy, proxy == "" || diskProviderURL(proxy, true)
 }
 
@@ -220,6 +223,9 @@ func diskEmbeddingRows(docs map[string]diskCredential, cfg diskFields, opts disk
 	if !diskProviderText(model) || strings.ContainsAny(model, "*?[") {
 		return nil, nil
 	}
+	if p != nil && opts.AccountsDir == "" {
+		opts.AccountsDir = p.AccountsDir
+	}
 	var out []dispatch.Account
 	// An embedding-only model allowlist may exclude every chat model.
 	// Reuse the same text-account gates without requiring a chat route.
@@ -245,7 +251,7 @@ func diskEmbeddingRows(docs map[string]diskCredential, cfg diskFields, opts disk
 			continue
 		}
 		a := dispatch.Account{UID: "embeddings:" + uid, Realm: "embeddings", SourceRealm: realm, Enabled: true, Headers: h,
-			URL: strings.TrimRight(base, "/") + "/v2/embeddings", Models: []string{model}, Priority: info.Priority, Weight: max(1, min(100, d.Weight)), Proxy: proxy}
+			URL: strings.TrimRight(base, "/") + "/v2/embeddings", Models: []string{model}, Priority: info.Priority, WarmupUntil: int64(info.WarmupUntil), Weight: max(1, min(100, d.Weight)), Proxy: proxy}
 		stamp, ok := d.bind(accountSource{uid: uid, realm: realm}, a, p, now)
 		if !ok || stamp.denied[strings.ToLower(model)] || stamp.until != 0 && stamp.until <= now+10 {
 			continue
