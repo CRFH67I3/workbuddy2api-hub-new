@@ -826,7 +826,7 @@ func (g *gateway) attempt(parent context.Context, p nativePlan, emit func([]byte
 			// Small error responses (including 429) can return the socket
 			// to the pool. Bound both the diagnostic read and its duration.
 			var detail []byte
-			if res.ContentLength != 0 && res.ContentLength <= 16384 {
+			if res.ContentLength != 0 && (res.ContentLength <= 16384 || res.ContentLength == -1) {
 				stop := time.AfterFunc(250*time.Millisecond, func() { cancel(errBody) })
 				var readErr error
 				detail, readErr = io.ReadAll(io.LimitReader(res.Body, 16385))
