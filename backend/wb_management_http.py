@@ -1074,6 +1074,16 @@ class ManagementRoutes:
     def _route_device_token_feeder_refresh(self):
         return wb_management_settings.device_token_feeder_refresh(app, self)
 
+    def _handle_routing_preview(self):
+        """Read-only dry-run of the routing stages (POST /settings/routing/preview)."""
+        import wb_management_settings
+        return wb_management_settings.routing_preview(app, self)
+
+    def _handle_routing_stats(self):
+        """24h routing observability summary (GET /settings/routing/stats)."""
+        import wb_management_settings
+        return wb_management_settings.routing_stats(app, self)
+
     def _handle_settings_save(self):
         """Persist panel-managed settings cleanly, refusing writes to corrupt settings.json."""
         payload = self._payload_or_error()
@@ -1177,6 +1187,16 @@ class ManagementRoutes:
                 if realm not in wb_settings.REALMS:
                     return self._error(400, "realm must be intl, cn, codearts, raccoon or empty",
                                        "invalid_request_error")
+                if "pool_scope" in item:
+                    pool_scope = str(item.get("pool_scope") or "").strip().lower()
+                    if pool_scope not in wb_settings.KEY_POOL_SCOPES:
+                        return self._error(400, "pool_scope must be empty, media, or all",
+                                           "invalid_request_error")
+                else:
+                    pool_scope = wb_settings.clean_key_pool_scope(stored.get("pool_scope"))
+                if pool_scope == "media" and realm not in ("", "cn", "intl"):
+                    return self._error(400, "media-only API key realm must be cn, intl, or empty",
+                                       "invalid_request_error")
                 if realm == "codearts" and not app._realm_selectable("codearts"):
                     return self._error(
                         400, "codearts realm is not configured; enable it in settings first",
@@ -1237,6 +1257,7 @@ class ManagementRoutes:
                     "realm": realm,
                     "models": models,
                     "accounts": accounts,
+                    "pool_scope": pool_scope,
                     "concurrency_limit": concurrency_limit,
                     "daily_token_limit": daily_token_limit,
                     "credit_limit": credit_limit,
@@ -1582,6 +1603,13 @@ class ManagementRoutes:
     def _route_accounts_login_start(self, payload):
         return wb_management_accounts.accounts_login_start(app, self, payload)
 
+    def _route_accounts_login_device_start(self, payload):
+        try:
+            result = wb_management_accounts.accounts_login_device_start(app, self, payload)
+        except wb_management_accounts.AccountRequestError as exc:
+            return self._error(*exc.args)
+        return self._json_panel(200, result)
+
     def _route_accounts_login_cancel(self, payload):
         return wb_management_accounts.accounts_login_cancel(app, self, payload)
 
@@ -1606,6 +1634,27 @@ class ManagementRoutes:
     def _route_accounts_session_probe(self, payload):
         try:
             result = wb_management_accounts.accounts_session_probe(app, payload)
+        except wb_management_accounts.AccountRequestError as exc:
+            return self._error(*exc.args)
+        return self._json_panel(200, result)
+
+    def _route_accounts_validate(self, payload):
+        try:
+            result = wb_management_accounts.accounts_validate(app, payload)
+        except wb_management_accounts.AccountRequestError as exc:
+            return self._error(*exc.args)
+        return self._json_panel(200, result)
+
+    def _route_accounts_web_session_login(self, payload):
+        try:
+            result = wb_management_accounts.accounts_web_session_login(app, payload)
+        except wb_management_accounts.AccountRequestError as exc:
+            return self._error(*exc.args)
+        return self._json_panel(200, result)
+
+    def _route_accounts_web_session_validate(self, payload):
+        try:
+            result = wb_management_accounts.accounts_web_session_validate(app, payload)
         except wb_management_accounts.AccountRequestError as exc:
             return self._error(*exc.args)
         return self._json_panel(200, result)

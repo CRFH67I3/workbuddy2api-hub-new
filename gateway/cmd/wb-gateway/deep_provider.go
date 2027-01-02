@@ -324,7 +324,11 @@ func (g *gateway) deepProvider(w http.ResponseWriter, r *http.Request, account d
 	}
 	ctx, cancel := context.WithCancelCause(r.Context())
 	defer cancel(nil)
-	ctx, ok = withUpstreamProxy(ctx, account.Proxy)
+	proxy := account.Proxy
+	if policy != nil && policy.Upstream.InferenceDirect {
+		proxy = ""
+	}
+	ctx, ok = withUpstreamProxy(ctx, proxy)
 	if !ok {
 		return nil, 502, errors.New("invalid provider proxy")
 	}
@@ -385,7 +389,7 @@ func (g *gateway) deepProvider(w http.ResponseWriter, r *http.Request, account d
 	}
 	timer := time.AfterFunc(headerTimeout, func() { cancel(errHeader) })
 	headerStarted := time.Now()
-	res, err := g.upstreamFor(account.UID).RoundTrip(g.trace(req))
+	res, err := g.upstreamForRealm(account.UID, account.Realm).RoundTrip(g.trace(req))
 	timer.Stop()
 	if err != nil && account.UID != "" {
 		g.dropAccountIdle(account.UID)

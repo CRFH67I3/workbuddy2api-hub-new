@@ -36,6 +36,59 @@ type Input struct {
 	CarryFrom string `json:"carry_from,omitempty"`
 }
 
+// SlowModeMaxConcurrentCap is the upper bound for SlowModeConfig.MaxConcurrent.
+const SlowModeMaxConcurrentCap = 100
+
+// SlowModeConfig locks each configured realm to a single active healthy account,
+// caps per-account concurrency to 1..100, and optionally forces a single upstream connection.
+type SlowModeConfig struct {
+	Enabled          bool     `json:"enabled"`
+	Realms           []string `json:"realms"`
+	MaxConcurrent    int      `json:"max_concurrent"`
+	SingleConnection bool     `json:"single_connection"`
+	PreferExpiring   bool     `json:"prefer_expiring,omitempty"`
+	SpreadSessions   bool     `json:"spread_sessions,omitempty"`
+}
+
+func (s SlowModeConfig) Active(realm string) bool {
+	if !s.Enabled || len(s.Realms) == 0 {
+		return false
+	}
+	target := strings.ToLower(strings.TrimSpace(realm))
+	if target == "" {
+		return false
+	}
+	for _, r := range s.Realms {
+		if strings.ToLower(strings.TrimSpace(r)) == target {
+			return true
+		}
+	}
+	return false
+}
+
+func (s SlowModeConfig) Limit() int {
+	if s.MaxConcurrent < 1 {
+		return 1
+	}
+	if s.MaxConcurrent > SlowModeMaxConcurrentCap {
+		return SlowModeMaxConcurrentCap
+	}
+	return s.MaxConcurrent
+}
+
+func (s SlowModeConfig) EffectiveLimit(global, account int) int {
+	base := effectiveAccountLimit(global, account)
+	cap := s.Limit()
+	if base > 0 {
+		return min(base, cap)
+	}
+	return cap
+}
+
+func (s SlowModeConfig) SingleConnectionFor(realm string) bool {
+	return s.Active(realm) && s.SingleConnection
+}
+
 type Config struct {
 	KeyFallback map[string][]string `json:"-"`
 	// Local admission guard, never configurable through a policy payload.
@@ -45,12 +98,14 @@ type Config struct {
 	Limit        int                `json:"limit"`
 	WaitMS       int                `json:"wait_ms"`
 	AccountLimit int                `json:"account_limit"`
+	SlowMode     SlowModeConfig     `json:"slow_mode,omitempty"`
 }
 
 type Key struct {
 	ID          string   `json:"id"`
 	Secret      string   `json:"secret"`
 	Realm       string   `json:"realm"`
+	PoolScope   string   `json:"pool_scope,omitempty"`
 	Enabled     bool     `json:"enabled"`
 	Models      []string `json:"models"`
 	Accounts    []string `json:"accounts"`
@@ -66,6 +121,7 @@ type Account struct {
 	Signing       map[string]string `json:"signing,omitempty"`
 	UID           string            `json:"uid"`
 	Realm         string            `json:"realm"`
+	PoolScope     string            `json:"pool_scope,omitempty"`
 	URL           string            `json:"url"`
 	Proxy         string            `json:"proxy"`
 	Headers       map[string]string `json:"headers"`
@@ -121,8 +177,9 @@ func effectiveAccountLimit(global, account int) int {
 	return account
 }
 
-func (p *Pool) allCooling(accounts []Account, in Input, id sessionID, limit int, now time.Time) bool {
+func (p *Pool) allCooling(accounts []Account, in Input, id sessionID, limit int, now time.Time, slow SlowModeConfig) bool {
 	seen := false
+	isSlow := slow.Active(in.Realm)
 	for i := range accounts {
 		a := &accounts[i]
 		if a.Expires != 0 && a.Expires <= now.Unix() {
@@ -134,6 +191,9 @@ func (p *Pool) allCooling(accounts []Account, in Input, id sessionID, limit int,
 			}
 		}
 		accLimit := effectiveAccountLimit(limit, a.MaxConcurrent)
+		if isSlow {
+			accLimit = slow.EffectiveLimit(limit, a.MaxConcurrent)
+		}
 		if accLimit > 0 && p.accounts[a.UID] >= accLimit {
 			return false
 		}
@@ -145,8 +205,9 @@ func (p *Pool) allCooling(accounts []Account, in Input, id sessionID, limit int,
 	return seen
 }
 
-func (p *Pool) allBlockedHourly(accounts []Account, in Input, id sessionID, limit int, now time.Time) bool {
+func (p *Pool) allBlockedHourly(accounts []Account, in Input, id sessionID, limit int, now time.Time, slow SlowModeConfig) bool {
 	seenHourly := false
+	isSlow := slow.Active(in.Realm)
 	for i := range accounts {
 		a := &accounts[i]
 		if a.Expires != 0 && a.Expires <= now.Unix() {
@@ -158,6 +219,9 @@ func (p *Pool) allBlockedHourly(accounts []Account, in Input, id sessionID, limi
 			}
 		}
 		accLimit := effectiveAccountLimit(limit, a.MaxConcurrent)
+		if isSlow {
+			accLimit = slow.EffectiveLimit(limit, a.MaxConcurrent)
+		}
 		if accLimit > 0 && p.accounts[a.UID] >= accLimit {
 			return false
 		}
@@ -194,6 +258,7 @@ type Pool struct {
 	recent         list.List
 	now            func() time.Time
 	hourly         map[string][]time.Time
+	slowActive     map[string]string
 }
 
 type scope struct{ uid, model string }
@@ -216,7 +281,28 @@ func New() *Pool {
 		last: make(map[string]uint64), scores: make(map[string]int64), cooldown: make(map[scope]time.Time),
 		health: make(map[string]accountHealth), throttles: make(map[scope]throttle),
 		sessions: make(map[sessionID]*list.Element), now: time.Now, hourly: make(map[string][]time.Time),
+		slowActive: make(map[string]string),
 	}
+}
+
+// SlowActive returns the currently locked account UID for realm under Slow Mode.
+func (p *Pool) SlowActive(realm string) string {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return p.slowActive[strings.ToLower(strings.TrimSpace(realm))]
+}
+
+// SlowActiveSnapshot returns a copy of locked realm -> UID bindings.
+func (p *Pool) SlowActiveSnapshot() map[string]string {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	out := make(map[string]string, len(p.slowActive))
+	for r, uid := range p.slowActive {
+		if uid != "" {
+			out[r] = uid
+		}
+	}
+	return out
 }
 
 type Lease struct {
@@ -565,9 +651,173 @@ func sessionFailureStatus(status int) bool {
 	return status >= 500 && status < 600
 }
 
+func (p *Pool) slowAccountLimited(a *Account, in Input, id sessionID, now time.Time) (limited bool, wake time.Duration, guardWaiting bool) {
+	if a.Expires != 0 && a.Expires <= now.Unix() {
+		return true, 0, false
+	}
+	if a.Guard != nil {
+		ready, waiting := p.creditReady(a, creditInput(in, id), now)
+		if !ready {
+			return true, 0, waiting
+		}
+	}
+	if ok, delay := p.hourlyAvailable(a.UID, a.HourlyLimit, now); !ok {
+		return true, delay, true
+	}
+	if delay := p.holdUntil(a.UID, in.Model).Sub(now); delay > 0 {
+		return true, delay, true
+	}
+	if p.health[a.UID].degradedUntil.After(now) {
+		return true, p.health[a.UID].degradedUntil.Sub(now), true
+	}
+	return false, 0, false
+}
+
+func accountSoonestExpiry(a *Account, now int64) int64 {
+	var best int64
+	for _, ts := range []int64{a.Schedule.SoonestUntil, a.Schedule.TodayUntil, a.Schedule.Until} {
+		if ts > now && (best == 0 || ts < best) {
+			best = ts
+		}
+	}
+	return best
+}
+
+func (p *Pool) pickSlow(accounts []Account, in Input, id sessionID, limit int, now time.Time, available bool, slow SlowModeConfig) (*Account, time.Duration, bool) {
+	if !now.Before(p.sweep) {
+		for target, until := range p.cooldown {
+			if !until.After(now) {
+				delete(p.cooldown, target)
+			}
+		}
+		p.sweepHealth(now)
+		p.sweep = now.Add(time.Minute)
+	}
+	if len(accounts) == 0 {
+		return nil, 0, false
+	}
+	// When spread_sessions is enabled, a conversation's bound account wins
+	// over the slow-mode pin while healthy and free so its prefix cache stays warm.
+	if slow.SpreadSessions && available && in.Session != "" {
+		if e := p.sessions[id]; e != nil {
+			for _, b := range e.Value.(*history).entries {
+				if !b.until.After(now) {
+					continue
+				}
+				for i := range accounts {
+					a := &accounts[i]
+					if a.UID != b.uid {
+						continue
+					}
+					limited, _, _ := p.slowAccountLimited(a, in, id, now)
+					if limited {
+						break
+					}
+					if p.accounts[a.UID] >= slow.EffectiveLimit(limit, a.MaxConcurrent) {
+						break
+					}
+					return a, 0, true
+				}
+			}
+		}
+	}
+	rkey := strings.ToLower(strings.TrimSpace(in.Realm))
+	pinned := p.slowActive[rkey]
+	prevIdx := -1
+	for i := range accounts {
+		if accounts[i].UID != pinned {
+			continue
+		}
+		prevIdx = i
+		a := &accounts[i]
+		limited, _, _ := p.slowAccountLimited(a, in, id, now)
+		if !limited {
+			accLimit := slow.EffectiveLimit(limit, a.MaxConcurrent)
+			if p.accounts[a.UID] >= accLimit {
+				if !slow.SpreadSessions {
+					// Default slow mode: stay locked on the healthy pinned account and wait in queue.
+					return nil, 0, true
+				}
+				// spread_sessions sub-mode: rotate to a free peer instead of queueing on this one.
+			} else {
+				return a, 0, true
+			}
+		}
+		break
+	}
+	var wake time.Duration
+	eligible := false
+	var warmCand *Account
+	var best *Account
+	var bestWarm bool
+	var bestExp int64
+	nowUnix := now.Unix()
+	for offset := 1; offset <= len(accounts); offset++ {
+		idx := offset - 1
+		if prevIdx >= 0 {
+			idx = (prevIdx + offset) % len(accounts)
+			if idx == prevIdx {
+				continue
+			}
+		}
+		a := &accounts[idx]
+		limited, delay, waiting := p.slowAccountLimited(a, in, id, now)
+		if limited {
+			if waiting {
+				eligible = true
+			}
+			if delay > 0 && (wake == 0 || delay < wake) {
+				wake = delay
+			}
+			continue
+		}
+		eligible = true
+		accLimit := slow.EffectiveLimit(limit, a.MaxConcurrent)
+		if p.accounts[a.UID] >= accLimit {
+			continue
+		}
+		if !available {
+			return a, wake, true
+		}
+		isWarm := a.WarmupUntil > nowUnix
+		if slow.PreferExpiring {
+			exp := accountSoonestExpiry(a, nowUnix)
+			if best == nil {
+				best, bestWarm, bestExp = a, isWarm, exp
+				continue
+			}
+			if bestWarm && !isWarm {
+				best, bestWarm, bestExp = a, isWarm, exp
+				continue
+			}
+			if bestWarm == isWarm && exp > 0 && (bestExp == 0 || exp < bestExp) {
+				best, bestWarm, bestExp = a, isWarm, exp
+			}
+			continue
+		}
+		if isWarm {
+			if warmCand == nil {
+				warmCand = a
+			}
+			continue
+		}
+		return a, 0, true
+	}
+	if slow.PreferExpiring {
+		return best, wake, eligible
+	}
+	if warmCand != nil {
+		return warmCand, 0, true
+	}
+	return nil, wake, eligible
+}
+
 // Caller holds mu. Session history is only a ranking hint over the current
 // permitted set. Among healthy peers prefer affinity, priority and latency.
-func (p *Pool) pick(accounts []Account, in Input, id sessionID, limit int, now time.Time, available bool) (*Account, time.Duration, bool) {
+func (p *Pool) pick(accounts []Account, in Input, id sessionID, limit int, now time.Time, available bool, slow ...SlowModeConfig) (*Account, time.Duration, bool) {
+	if len(slow) > 0 && slow[0].Active(in.Realm) {
+		return p.pickSlow(accounts, in, id, limit, now, available, slow[0])
+	}
 	if !now.Before(p.sweep) {
 		for target, until := range p.cooldown {
 			if !until.After(now) {
@@ -833,18 +1083,22 @@ reload:
 			now := p.now()
 			capacity := (cfg.Limit == 0 || p.total < cfg.Limit) && (k.Limit == 0 || p.keys[k.ID] < k.Limit)
 			available := capacity && p.turn(&ticket, now)
-			selected, wake, eligible := p.pick(accounts, in, id, cfg.AccountLimit, now, available)
+			selected, wake, eligible := p.pick(accounts, in, id, cfg.AccountLimit, now, available, cfg.SlowMode)
 			if !eligible {
 				p.mu.Unlock()
 				return nil, http.StatusServiceUnavailable, errors.New("no eligible account")
 			}
-			coolingOnly := selected == nil && capacity && wake > 0 && p.allCooling(accounts, in, id, cfg.AccountLimit, now)
-			hourlyOnly := selected == nil && capacity && wake > 0 && !coolingOnly && p.allBlockedHourly(accounts, in, id, cfg.AccountLimit, now)
+			coolingOnly := selected == nil && capacity && wake > 0 && p.allCooling(accounts, in, id, cfg.AccountLimit, now, cfg.SlowMode)
+			hourlyOnly := selected == nil && capacity && wake > 0 && !coolingOnly && p.allBlockedHourly(accounts, in, id, cfg.AccountLimit, now, cfg.SlowMode)
 			if selected != nil && available {
 				a := *selected
 				if queued {
 					p.dequeue(&ticket, true)
 					queued = false
+				}
+				if cfg.SlowMode.Active(in.Realm) {
+					rkey := strings.ToLower(strings.TrimSpace(in.Realm))
+					p.slowActive[rkey] = a.UID
 				}
 				p.total++
 				p.keys[k.ID]++
@@ -889,7 +1143,7 @@ reload:
 					p.mu.Unlock()
 					continue
 				}
-				ticket = waiter{revision: revision, model: in.Model, limit: k.Limit, accountLimit: cfg.AccountLimit, candidates: accounts, credit: creditInput(in, id)}
+				ticket = waiter{revision: revision, model: in.Model, realm: in.Realm, slowMode: cfg.SlowMode, limit: k.Limit, accountLimit: cfg.AccountLimit, candidates: accounts, credit: creditInput(in, id), input: in, session: id}
 				p.enqueue(&ticket, k.ID)
 				queued = true
 				p.mu.Unlock()

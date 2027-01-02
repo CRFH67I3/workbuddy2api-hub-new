@@ -133,6 +133,9 @@ func creditSchedule(raw json.RawMessage, now time.Time, days, cap float64, remai
 		if left <= 0 {
 			continue
 		}
+		if s.SoonestUntil == 0 || end.Unix() < s.SoonestUntil {
+			s.SoonestUntil = end.Unix()
+		}
 		if !end.After(endOfToday) && (s.TodayUntil == 0 || end.Unix() < s.TodayUntil) {
 			s.TodayUntil = end.Unix()
 		}

@@ -198,9 +198,19 @@ func (m mediaCall) send(ctx context.Context, transport *http.Transport, method, 
 		if m.g != nil && m.g.deep != nil {
 			if p := m.g.deep.policy.Load(); p != nil && p.AccountsDir != "" {
 				upCfg := readDiskUpstreamDeviceConfig(p.AccountsDir)
+				if reason := diskDeviceTokenGateBlock(
+					p.AccountsDir, upCfg, m.account.Realm, p.Profiles[m.account.UID],
+					m.account.UID, p.AccountDeviceTokens[m.account.UID],
+					req.Header.Get("X-Enterprise-Id"), req.Header.Get("Authorization"),
+				); reason != "" {
+					return nil, mediaFail(503, "device-token gate: "+reason)
+				}
 				if diskLinuxCNClient(upCfg, m.account.Realm, p.Profiles[m.account.UID]) {
 					req.Header.Del("X-Device-Token")
 					req.Header.Set("X-Device-Token-Error", linuxDeviceTokenError)
+				} else if diskLegacy279CNClient(upCfg, m.account.Realm, p.Profiles[m.account.UID]) {
+					req.Header.Del("X-Device-Token")
+					req.Header.Del("X-Device-Token-Error")
 				} else if diskDeviceTokenAllowed(upCfg, m.account.Realm) {
 					freshDevTok := resolveDiskDeviceToken(p.AccountsDir, upCfg, m.account.Realm, m.account.UID, p.AccountDeviceTokens[m.account.UID], "")
 					if freshDevTok != "" {
@@ -246,7 +256,13 @@ func (m mediaCall) send(ctx context.Context, transport *http.Transport, method, 
 }
 
 func (m mediaCall) accountContext(timeout time.Duration) (context.Context, context.CancelFunc, error) {
-	ctx, ok := withUpstreamProxy(m.ctx, m.account.Proxy)
+	proxy := m.account.Proxy
+	if m.g != nil && m.g.deep != nil {
+		if p := m.g.deep.policy.Load(); p != nil && p.Upstream.InferenceDirect {
+			proxy = ""
+		}
+	}
+	ctx, ok := withUpstreamProxy(m.ctx, proxy)
 	if !ok {
 		return nil, nil, mediaFail(502, "invalid media proxy")
 	}
@@ -264,7 +280,7 @@ func (m mediaCall) post(path string, body any, timeout time.Duration) (map[strin
 		return nil, err
 	}
 	defer cancel()
-	resp, err := m.send(ctx, m.g.upstreamFor(m.account.UID), "POST", m.origin+path, "application/json", "application/json", b, true)
+	resp, err := m.send(ctx, m.g.upstreamForRealm(m.account.UID, m.account.Realm), "POST", m.origin+path, "application/json", "application/json", b, true)
 	if err != nil {
 		return nil, err
 	}

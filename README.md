@@ -15,7 +15,7 @@
 > **风险提示**：2026-10-23 起上游显著收紧非官方客户端拦截；本项目仅供协议学习与个人自用，请优先使用官方客户端，勿用主账号、勿共享或转售，使用导致的限流、风控或封禁由使用者自行承担。
 
 <p align="center">
-  <a href="https://github.com/niyouqianma/workbuddy2api-hub/releases"><img src="https://img.shields.io/badge/Release-v2.9.4-2496ED?style=flat-square" alt="Version 2.9.4"></a>
+  <a href="https://github.com/niyouqianma/workbuddy2api-hub/releases"><img src="https://img.shields.io/badge/Release-v2.9.8-2496ED?style=flat-square" alt="Version 2.9.8"></a>
   <img src="https://img.shields.io/badge/Python-3.9+-blue.svg?style=flat-square" alt="Python">
   <img src="https://img.shields.io/badge/API-OpenAI_Compatible-412991?style=flat-square" alt="OpenAI API">
   <img src="https://img.shields.io/badge/Dual_Engine-Python_&_Go-0DBD8B?style=flat-square" alt="Dual Engine">
@@ -23,6 +23,14 @@
 </p>
 
 ## 合作伙伴
+
+<a href="https://familypro.io/cn/products/gpt-top-up?invite=ZYADFVRD&utm_source=workbuddy2api-hub&promo=WBAH"><img width="1280" height="160" alt="FamilyPro GPT 代充" src="docs/images/familypro_banner.jpg" /></a>
+
+FamilyPro｜稳定运营 3 年的 AI 会员购买优惠平台，提供 ChatGPT Plus 原账号直充，无需海外信用卡，支持支付宝支付，通常几分钟到账。充值失败全额退款，掉会员有质保。访问产品链接直接获取 95 折优惠（优惠码：`WBAH`）。
+
+GPT代充直达链接：[访问FamilyPro官网](https://familypro.io/cn/products/gpt-top-up?invite=ZYADFVRD&utm_source=workbuddy2api-hub&promo=WBAH)
+
+---
 
 <a href="https://www.ipwo.net/?ref=githubworkbuddy2apihub"><img width="5120" height="601" alt="IPWO 住宅代理" src="https://github.com/user-attachments/assets/e74e1c0a-d60f-46df-ae2f-84cbfb796db2" /></a>
 
@@ -202,10 +210,68 @@ export PYTHONPATH=backend   # PowerShell: $env:PYTHONPATH = "backend"
 python -X utf8 tests/run_all.py
 ```
 
-- 423 个套件：317 个 Python + 106 个 JS（`node` 须在 `PATH` 上）。
+- 435 个套件：324 个 Python + 111 个 JS（`node` 须在 `PATH` 上）。
 - 完整版本更新历史请参阅 [**docs/CHANGELOG.md**](https://github.com/niyouqianma/workbuddy2api-hub/blob/main/docs/CHANGELOG.md)。
 
 ---
+
+### v2.9.8
+
+- **`v2.7.9` 经典画像一键开关（`upstream.client_platform = "legacy_279"`，覆盖 CN 桌面端 + CN CLI，Python + Go + UI）**：保留新版全部功能同时将 CN 桌面端还原为 `5.11.3 / CLI 2.176.0`、将 CN `product=cli` 还原为 `CLI/2.168.2 / SDK 6.25.0`，统一走 `copilot.tencent.com`、省略 `extra_vars` / `X-Device-Token` / `X-Device-Token-Error`（桌面端同时省略 `cache_retention` 与 gzip，CLI 保留 `cache_retention: "long"` 与 gzip）；并修复 Linux `5.11.8` 模式下 `harnessVersion` 写成 `2.185.0` 的不一致（统一为 `2.176.0`）。
+- **One-click `v2.7.9` classic profile (`upstream.client_platform = "legacy_279"`, CN desktop + CN CLI, Python + Go + UI)**: Restores CN desktop (`5.11.3 / CLI 2.176.0`) and CN CLI (`CLI/2.168.2 / SDK 6.25.0`) to `v2.7.9` wire identity over `copilot.tencent.com`, omitting `extra_vars`, `X-Device-Token`, and `X-Device-Token-Error` (desktop also omits `cache_retention` & gzip; CLI keeps both). Also fixes CN Linux `5.11.8` `harnessVersion` (`2.185.0` → `2.176.0`).
+- **CN 设备令牌严格门禁（`upstream.device_token_strict`，解决 #306，默认关闭）**：开启后若普通 CN 账号缺少 `X-Device-Token` 或推送令牌过期超过 300s，在出站前返回 HTTP `503` 且不冷却账号；自动豁免 `legacy_279`、`linux`、`intl`、企业号与静态 API Key。
+- **Opt-in strict CN `X-Device-Token` gate (`upstream.device_token_strict`, fixes #306, default off)**: Returns HTTP `503` without cooling the account when a normal CN account lacks `X-Device-Token` or has a stale (>300s) pushed token; exempts `legacy_279`, `linux`, `intl`, enterprise accounts, and static API keys.
+- **`/v1/models` 补充免费/倍率元数据 + 可选名称标倍率（解决 #310，Python + Go + UI）**：常驻返回 `is_free` / `isFree`、`price_factor` / `priceFactor`，并新增默认关闭的 `model_name_price_tag` 开关（开启后在 `name` 末尾追加 `(免费)` / `(×0.21)`）。
+- **`/v1/models` free/price metadata & opt-in name tag (fixes #310, Python + Go + UI)**: Always emits `is_free`/`isFree` and `price_factor`/`priceFactor`, plus an opt-in `model_name_price_tag` toggle appending `(免费)` / `(×0.21)` to `name`.
+- **账号校验能力 5 件套（整合 PR #304，Python + Go 续期对齐 + 面板）**：新增 `refreshExpiresAt` 跟踪与本地过期预检、`/v2/plugin/account(s)` 上游账号信息校验与 `POST /accounts/validate`、设备码登录 `/v2/plugin/device/auth/code`、Web 会话 Cookie（`wb_web_session.py`，0600 存储、排除备份），以及 `workbuddy-desktop.*.info` 备份导入；新增 `tests/_test_account_validation_extra.py` 与 Go `account_validation_test.go`。
+- **Account validation 5-pack (PR #304, Python + Go refresh parity + panel)**: Adds `refreshExpiresAt` tracking with local expiry pre-checks, upstream validation via `/v2/plugin/account(s)` and `POST /accounts/validate`, device-code login via `/v2/plugin/device/auth/code`, Web session cookies in `wb_web_session.py` (0600 store, excluded from backups), and `workbuddy-desktop.*.info` backup glob import.
+- **慢速模式新增可选子模式「一账号一会话」（`slow_mode.spread_sessions`，整合 PR #309，默认关闭）**：默认保持原有「单账号锁定排队等待」不变；开启后首选账号满载时将新会话分流至下一个空闲健康账号并保留会话亲和性，仅全部可用账号占满时才排队等待/报繁忙。
+- **Optional Slow Mode `spread_sessions` sub-mode (PR #309, default off)**: Preserves single-account-lock queueing by default; when enabled, overflows new sessions to free healthy peers while keeping session affinity and waiting only when all usable accounts are full.
+- **测试**：全套 **435 个套件（324 Python + 111 JS）** 与 Go 4/4 包全量测试全部通过。
+
+### v2.9.7
+
+- **API Key 三档号池隔离（`pool_scope`: `""` / `"media"` / `"all"`，Python + Go + 面板 UI）**：默认 `""` 仅返回聊天模型；`"media"` 仅返回对应渠道媒体模型、生图/生视频强制路由至媒体池账号并拒绝聊天路由（403）；`"all"` 合并返回聊天与媒体模型，方便无限画布等单 Key 场景；新增 `tests/_test_api_key_pool_scope.py`、`tests/_test_api_key_pool_scope_ui.js` 与 Go `key_pool_scope_test.go`。
+- **3-tier API key `pool_scope` (`""` / `"media"` / `"all"`, Python + Go + UI)**: Default `""` returns chat models only; `"media"` exposes only the realm's media models, strictly routes image/video calls to media-pool accounts, and rejects chat routes with 403; `"all"` merges chat and media models for single-key infinite-canvas setups (`_test_api_key_pool_scope.py`, `_test_api_key_pool_scope_ui.js`, `key_pool_scope_test.go`).
+- **推理直连分流（`upstream.inference_direct`，Python + Go + 面板 UI）**：新增 `upstream.inference_direct` 开关（默认关闭），开启后聊天/媒体推理请求直连上游降延迟，登录/刷新/签到/积分等账号任务仍走账号绑定代理槽；新增 `gateway/cmd/wb-gateway/inference_direct_test.go`。
+- **Direct inference routing (`upstream.inference_direct`, Python + Go + UI)**: Adds opt-in `upstream.inference_direct` (default off) to send chat/media inference traffic directly upstream for lower latency while keeping login/refresh/check-in/credit account tasks on the account's bound proxy slot (`inference_direct_test.go`).
+- **Linux `5.11.8` 模式登录与目录请求头全链路对齐**：修复开启 `cn_linux` 时 `poll_login` 与 `/v3/config` 目录拉取仍混用 Windows `5.13.2` UA 或重发 `X-Device-Token` 的问题，确保登录、换令牌、目录刷新与对话全程身份一致。
+- **Linux `5.11.8` login & catalog header alignment**: Fixes `poll_login` and `/v3/config` catalog fetches leaking Windows `5.13.2` UA or `X-Device-Token` when `cn_linux` is enabled so login, token exchange, catalog refresh, and chat share a single consistent identity.
+- **后台 `/v3/config` 目录刷新 401/12153 隔离与候选轮换**：新增 `AccountPool.representative_candidates` 最多顺延尝试 5 个候选账号，对确认吊销（`12153` / `revoked`）标 `token_expired` 落盘隔离，对瞬时 401 使用 300 秒目录级跳过缓存避免空刷死号且不影响健康聊天调度；新增 `tests/_test_linux_login_catalog_and_inference_direct.py`。
+- **Background `/v3/config` 401/12153 isolation & candidate rotation**: Adds `AccountPool.representative_candidates` (up to 5 candidates), persists `token_expired` on confirmed revocation (`12153` / `revoked`), and places transient 401 accounts into a 300s catalog-only skip cache without harming healthy chat routing (`_test_linux_login_catalog_and_inference_direct.py`).
+- **上下文窗口与最大输出可配置 + camelCase 字段（整合 PR #302，修复 #299）**：Python + Go `/v1/models` 补齐 `maxInputTokens` / `maxOutputTokens` 与 `context_length_default` / `max_output_tokens_default`；新增 `context_window_cap`、`context_window_overrides`、`max_output_overrides` 设置与模型清单下拉切换，并修正模型来源横幅压缩问题。
+- **Configurable context window / max output & camelCase fields (PR #302, fixes #299)**: Adds `maxInputTokens` / `maxOutputTokens` and `*_default` fields across Python and Go `/v1/models`, adds `context_window_cap` / `context_window_overrides` / `max_output_overrides` with model-list dropdown selectors, and fixes squeezed non-API source banners.
+- **Go 内核放行 Hermes 消息级 `token_count` 提示字段（修复 #298）**：在 `deep_protocol.go` 的 `protocolChatMessageHints` 中按数值校验放行且不转发上游，解决 Hermes 工具调用后下一轮 400 中断问题。
+- **Allow numeric Hermes `token_count` message hint in Go gateway (fixes #298)**: Adds `"token_count": protocolIsNumber` to `protocolChatMessageHints` (validated locally and never forwarded upstream) so Hermes tool-call histories stop failing with HTTP 400.
+- **网页工具 follow-up 路由透传 & 路由统计 GET 入口（整合 PR #300 + #295）**：`follow_up_with_tool_results()` 补齐 `allowed_models` / `routing_order` 参数防按 Key 路由触发 502；补齐 `GET /settings/routing/stats` 路由修复 24 小时统计 404。
+- **Web-tool follow-up routing passthrough & `GET /settings/routing/stats` (PR #300 + #295)**: Forwards `allowed_models` / `routing_order` in `follow_up_with_tool_results()` to prevent HTTP 502 on per-key routing, and registers `GET /settings/routing/stats` to fix 404 in the Routing dashboard.
+- **慢速模式排队超时与动态代理换 IP 健康状态同步（整合 PR #296 + #297）**：Python 慢速模式排队改用 `CHAT_SLOT_WAIT_SECONDS`（默认 30s）并在锁定号失效时立即重选，CodeArts / 小浣熊复用锁定号校验 `has_model()`；API 动态代理换 IP / 改提取链接清除旧出口 `health_*` 并增加 CAS 防陈旧结果回写。
+- **Slow-mode queueing & API proxy health sync (PR #296 + #297)**: Classic Slow Mode now waits up to `CHAT_SLOT_WAIT_SECONDS` (30s default) and repicks immediately if the locked account becomes unready, while CodeArts/Raccoon check `has_model()` on pinned reuse; API-extracted dynamic proxies clear stale `health_*` on IP/URL change with CAS guards against late probe/refresh writes.
+- **测试**：全套 **434 个套件（323 Python + 111 JS）** 与 Go 4/4 包测试全部通过。
+
+### v2.9.6
+
+- **慢速模式 + 临期账号优先（Python + Go + 面板 UI）**：新增 `slow_mode` 设置，支持按渠道（`cn` / `intl` / `codearts` / `raccoon`）锁定单健康账号、单连接、并发上限 `≤ 2`，繁忙时排队等待不拉起第二个号（且不阻塞其他渠道）；仅在当前账号触发限流/冷却/额度耗尽/401/不可用时才顺延切换；可选 `prefer_expiring`（选号/切号优先积分最早到期账号）；新增 `tests/_test_slow_mode.py`、`tests/_test_slow_mode_ui.js` 与 Go `slow_mode_test.go`。
+- **Per-channel Slow Mode & expiring-first selection (Python + Go + UI)**: Adds `slow_mode` to lock selected realms (`cn` / `intl` / `codearts` / `raccoon`) to a single healthy account with concurrency `≤ 2` and a single upstream connection, queueing without waking a second account and switching only on limit/cooldown/quota/401/error; optional `prefer_expiring` picks the soonest-expiring credits account first on start/switch (`_test_slow_mode.py`, `_test_slow_mode_ui.js`, `slow_mode_test.go`).
+- **代理槽定时健康探活与故障自动转移（#288）**：新增纯标准库 `backend/wb_proxy_health.py`（已登记 `release/portable.txt`）与 `proxy_health` 设置，支持定时探活、连续失败阈值标为「异常」并自动按策略（`none` / `other_slot` / `other_slot_or_direct` / `direct`）切换出口、恢复后自动切回原槽；新增 `POST /proxy/slots/health-check` 与面板探活条；新增 `tests/_test_proxy_health_failover.py`。
+- **Proxy slot health check & automatic failover (#288)**: Adds `backend/wb_proxy_health.py` and `proxy_health` settings for periodic probing, consecutive-failure `unhealthy` marking, automatic failover (`none` / `other_slot` / `other_slot_or_direct` / `direct`), automatic recovery back to the bound slot, `POST /proxy/slots/health-check`, and panel controls (`_test_proxy_health_failover.py`).
+- **OAuth 登录防 12153 与并发加固（整合 PR #289 + #290）**：未开启 `session_heartbeat` 时 `auth/state` 不再发送桌面在线设备头（`X-Device-Id` / `X-Channel-Device-Id` / `X-Device-Name`）；`poll_login` 换 token 显式 `retries=1`、入池后立即 `pop(state)` 避免慢签到期间重复消费；目录模式缺 `default.txt` 时登录借用 30 分钟内新鲜 `<uid>.txt`；前端 `pollLogin` 增加 60s 窗口去重与代际标记防竞态。
+- **OAuth login 12153 & concurrency hardening (PR #289 + #290)**: Gates desktop presence headers on `auth/state` behind `session_heartbeat.enabled`; enforces `retries=1` and early `pop(state)` before slow check-in in `poll_login`; adds directory-mode login token fallback; adds 60s in-flight deduplication and stale-response guard in frontend `pollLogin`.
+- **路由调度中心（整合 PR #291）**：新增 `backend/wb_routing_order.py` 与 Go 侧 `realmFirst` 支持，允许全局或按 Key 自定义 `model_fallback` 与 `realm_fallback` 优先级顺序，提供只读试算 `POST /settings/routing/preview`、24h 统计与一级「路由调度」页面。
+- **Routing control center (PR #291)**: Adds `backend/wb_routing_order.py` and Go `realmFirst` support for configurable global/per-key `model_fallback` vs `realm_fallback` ordering with preview API, 24h stats, and a top-level Routing page.
+- **设置页主题/布局一致与动态计数（整合 PR #292）**：传统与新版 `next` 布局的 `data-cat` / `data-settings-group` 严格统一，移除写死数字改为动态统计，并补充 `CONTRIBUTING.md` 硬性约束与 `tests/_test_settings_theme_parity.js`。
+- **Settings theme parity & dynamic counts (PR #292)**: Aligns `data-cat` and `data-settings-group` across classic and `next` layouts, replaces hardcoded badge/summary counts with dynamic `wbSyncSettingsCounts()`, and adds `_test_settings_theme_parity.js`.
+- **测试**：全套 **431 个套件（321 Python + 110 JS）** 与 Go 4/4 包测试全部通过。
+
+### v2.9.5
+
+- **原生 API 提取型动态代理槽**：新增纯标准库 `backend/wb_proxy_api.py`（已登记 `release/portable.txt`），代理槽可直接粘贴 91HTTP / JSON / 文本列表提取链接并自动切换为「API 动态」模式；支持保存自动首提、一键「换 IP」、按 TTL 定时续期（空闲未绑定槽位跳过自动刷新避免消耗额度）、HTTP 407 / 连接故障异步轮换（15s 冷却）、失败退避保留旧 IP、默认隐藏敏感参数与提取代理密码，并兼容 Go 网关（未提取前不回退直连）；新增 `tests/_test_proxy_api_slots.py`、`tests/_test_proxy_api_ui.js` 与 Go `TestDiskAccountsApiDynamicProxySlot`。
+- **Native API-extracted dynamic proxy slots**: Adds stdlib `backend/wb_proxy_api.py` (registered in `release/portable.txt`) so proxy slots accept extraction URLs (91HTTP / JSON / text lists) directly with auto-detection on paste, auto-extraction on save, one-click Rotate IP, TTL refresh (skipping idle unbound slots to preserve quota), HTTP 407 / transport error auto-rotation (15s cooldown), backoff preserving the last good IP, secret masking for both API params and extracted credentials, and Go gateway compatibility without direct fallback (`_test_proxy_api_slots.py`, `_test_proxy_api_ui.js`, `TestDiskAccountsApiDynamicProxySlot`).
+- **P0 积分单位与切片包记账修复**：`wb_accounts.py` 与 Go `disk_settings_schedule.go` 支持积分单位识别与 NaN/Inf/负数清洗，CN 详细/回退路径按 `AccountId` 去重，将非积分包（如 `point`）移出 credits 总额并归入 `resource_points_remain`，暴露 `daily_slice_packages` 且到期计算跳过非积分包；新增 `tests/_test_credit_unit_and_slice_packages.py`。
+- **P0 credit unit & slice-package accounting**: Adds unit-aware parsing and NaN/Inf/negative clamping across `wb_accounts.py` and Go `disk_settings_schedule.go`, deduplicates CN packages by `AccountId`, excludes non-credit packages (e.g. `point`) from credit totals into `resource_points_remain`, exposes `daily_slice_packages`, and skips non-credit packages in expiry calculations (`_test_credit_unit_and_slice_packages.py`).
+- **P1 稳定性、调度与协议对齐**：SQLite 锁超时统一提升至 30s；签到安全封禁持久化至北京时间次日零点；刷新非吊销指数退避（60→960s）与在途成功时间戳防回写；注销/吊销持有保护与 active desktop client UID 跳过；登录限流与紧急账号优先调度；全模型工具 schema 内联、DSML `string="false"` 解码、`<thinking>` 流式拆分与 reasoning echo 清理、`11128` 消毒、`11153` 末尾工具消息修复、正常流终止 `[DONE]` 修正；Go 限制持有返回 429 + `Retry-After` 且裸 500 不误记冷却；CN Linux 身份与 `www.workbuddy.cn` 端点对齐。
+- **P1 resilience, scheduler & protocol parity**: Raises SQLite lock timeouts to 30s; persists Beijing-midnight check-in security blocks; adds refresh exponential backoff (60→960s) and stale in-flight write-back guards; honors revocation wave holds and active desktop client UID skip; adds login rate limiting and urgent scheduler priority; enables inline tool schemas for all models, DSML `string="false"` decoding, streaming `<thinking>` splitting & echo stripping, `11128` sanitization, `11153` trailing-tool repair, and SSE `[DONE]` fixes; returns 429 + `Retry-After` on Go restriction holds without blaming bare 500s; aligns CN Linux identity and `www.workbuddy.cn` endpoints.
+- **测试**：全套 **425 个套件（318 Python + 107 JS）** 与 Go 4/4 包测试全部通过。
 
 ### v2.9.4
 

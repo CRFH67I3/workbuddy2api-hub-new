@@ -754,6 +754,11 @@ func (g *gateway) deepRequest(w http.ResponseWriter, r *http.Request, routeName 
 		reject(401, "invalid API key")
 		return
 	}
+	reqKey, hasReqKey := dispatch.RouteKey(p.Config, secret)
+	if hasReqKey && reqKey.PoolScope == "media" && routeName != "image" && routeName != "video" {
+		reject(403, "API key is restricted to media pool only")
+		return
+	}
 	if r.Method != "POST" && !(routeName == "video" && (r.Method == "GET" || r.Method == "DELETE")) {
 		reject(405, "method not supported")
 		return
@@ -968,6 +973,9 @@ func (g *gateway) deepRequest(w http.ResponseWriter, r *http.Request, routeName 
 			if _, held := d.restricted.Load(a.UID); held {
 				continue
 			}
+			if hasReqKey && reqKey.PoolScope == "media" && (routeName == "image" || routeName == "video") && a.PoolScope != "media" {
+				continue
+			}
 			if chat && a.Realm != "codearts" && a.Realm != "raccoon" && routeName != "embeddings" {
 				if rem := d.revocationHoldRemaining(a.Realm, egressKey(a.Proxy), nowForBreaker); rem > 0 {
 					if realm == "" || a.Realm == realm {
@@ -1096,6 +1104,10 @@ func (g *gateway) deepRequest(w http.ResponseWriter, r *http.Request, routeName 
 	var providerErr *providerHTTPError
 	streaming, _ := body["stream"].(bool)
 	for {
+		var prevSlow map[string]string
+		if p.SlowMode.Enabled {
+			prevSlow = d.pool.SlowActiveSnapshot()
+		}
 		var code int
 		lease, code, err = d.pool.AcquireLive(r.Context(), load, quota)
 		if err != nil {
@@ -1151,6 +1163,9 @@ func (g *gateway) deepRequest(w http.ResponseWriter, r *http.Request, routeName 
 		blocked = false
 		localMediaMessage = ""
 		a := lease.Account
+		if prev := prevSlow[strings.ToLower(strings.TrimSpace(a.Realm))]; prev != "" && prev != a.UID && p.SlowMode.Active(a.Realm) {
+			g.dropAccountIdle(prev)
+		}
 		if chat && a.Guard != nil && a.Guard.Precheck && a.Guard.Cost == 0 && a.Guard.Applies(input.Model, false) {
 			notifyMissingRate()
 		}
@@ -1181,6 +1196,9 @@ func (g *gateway) deepRequest(w http.ResponseWriter, r *http.Request, routeName 
 			plan.Redact = redact
 			plan.Upstream.URL = a.URL
 			plan.Upstream.Proxy = a.Proxy
+			if p.Upstream.InferenceDirect {
+				plan.Upstream.Proxy = ""
+			}
 			plan.Upstream.AccountUID = a.UID
 			plan.Upstream.HeaderMS = p.Upstream.headerMS()
 			plan.Upstream.IdleMS = p.Upstream.idleMS(model, plan.Effort)
@@ -1420,9 +1438,21 @@ func (g *gateway) deepRequest(w http.ResponseWriter, r *http.Request, routeName 
 		}
 		if p.AccountsDir != "" && !provider && plan.Upstream.Headers != nil {
 			upCfg := readDiskUpstreamDeviceConfig(p.AccountsDir)
+			if reason := diskDeviceTokenGateBlock(
+				p.AccountsDir, upCfg, a.Realm, p.Profiles[a.UID],
+				a.UID, p.AccountDeviceTokens[a.UID],
+				plan.Upstream.Headers["X-Enterprise-Id"], plan.Upstream.Headers["Authorization"],
+			); reason != "" {
+				status = 503
+				reject(status, "device-token gate: "+reason)
+				return
+			}
 			if diskLinuxCNClient(upCfg, a.Realm, p.Profiles[a.UID]) {
 				delete(plan.Upstream.Headers, "X-Device-Token")
 				plan.Upstream.Headers["X-Device-Token-Error"] = linuxDeviceTokenError
+			} else if diskLegacy279CNClient(upCfg, a.Realm, p.Profiles[a.UID]) {
+				delete(plan.Upstream.Headers, "X-Device-Token")
+				delete(plan.Upstream.Headers, "X-Device-Token-Error")
 			} else if diskDeviceTokenAllowed(upCfg, a.Realm) {
 				freshDevTok := resolveDiskDeviceToken(p.AccountsDir, upCfg, a.Realm, a.UID, p.AccountDeviceTokens[a.UID], "")
 				if freshDevTok != "" {
@@ -1574,6 +1604,23 @@ func (g *gateway) deepRequest(w http.ResponseWriter, r *http.Request, routeName 
 			}
 		}
 		if chat && !provider && status == 429 && p.ModelFallback.Enabled && written.status == 0 && len(usage) == 0 && r.Context().Err() == nil {
+			// Realm-first routing order: try the remaining exits with the current
+			// model before hopping along the 6004 model chain. Mirrors Python
+			// wb_realm_fallback._open_realm_first.
+			if key, ok := dispatch.RouteKey(cfg, secret); p.realmFirst(func() string {
+				if ok {
+					return key.ID
+				}
+				return ""
+			}()) && candidateIndex+1 < len(candidates) {
+				candidateIndex++
+				last = lease
+				lease.Release(status)
+				attempted = false
+				d.persistCooldown()
+				lease = nil
+				continue
+			}
 			if fallbackModels == nil {
 				triedModels[strings.ToLower(initialModel)] = true
 				for _, cand := range resolveModelFallbackCandidates(p, a.Realm, initialModel, cfg.Accounts) {

@@ -24,6 +24,8 @@ import time
 
 import wb_client_aliases
 import wb_model_fallback
+import wb_proxy_api
+import wb_routing_order
 import wb_time
 
 DEFAULT_PANEL_PASSWORD = "admin"
@@ -719,6 +721,16 @@ def key_allows_model(entry, model):
 #: in practice; the cap only stops a hand-edited file from growing the
 #: per-request filter without bound.
 KEY_ACCOUNTS_MAX = 200
+KEY_POOL_SCOPES = ("", "media", "all")
+
+
+def clean_key_pool_scope(value):
+    s = str(value or "").strip().lower()
+    return s if s in KEY_POOL_SCOPES else ""
+
+
+def key_pool_scope(entry):
+    return clean_key_pool_scope((entry or {}).get("pool_scope"))
 #: Account ids are UUIDs (36 chars); the length cap leaves room for a future
 #: shorter ref without accepting arbitrary text.
 KEY_ACCOUNT_MAX_LEN = 128
@@ -820,6 +832,7 @@ def _clean_key_entry(entry):
         "realm": realm,
         "models": _clean_model_patterns(entry.get("models")),
         "accounts": _clean_account_refs(entry.get("accounts")),
+        "pool_scope": clean_key_pool_scope(entry.get("pool_scope")),
         "concurrency_limit": concurrency,
         "daily_token_limit": _clean_daily_token_limit(entry.get("daily_token_limit")),
         "credit_limit": clean_credit_limit(entry.get("credit_limit")),
@@ -883,6 +896,7 @@ def _api_keys_cached(accounts_dir, include_deleted=False):
                     "key": legacy,
                     "realm": "",
                     "models": [],
+                    "pool_scope": "",
                     "enabled": True,
                     "created_at": "",
                     "deleted_at": "",
@@ -930,6 +944,7 @@ def _retired_key_entry(old):
         "key": "",
         "realm": old.get("realm") or "",
         "models": old.get("models") or [],
+        "pool_scope": clean_key_pool_scope(old.get("pool_scope")),
         "enabled": False,
         "created_at": old.get("created_at") or "",
         "deleted_at": old.get("deleted_at") or wb_time.strftime("%Y/%m/%d %H:%M"),
@@ -1017,6 +1032,11 @@ def set_api_keys(accounts_dir, keys, delete_ids=None):
         # source of truth and the list survives a restart.
         data.pop("api_key", None)
         data.pop("api_key_set", None)
+        # 删除 Key 时同步清掉 routing.key_orders 里的残留覆盖，避免 256 条上限被墓碑占满。
+        routing = data.get("routing")
+        if isinstance(routing, dict) and isinstance(routing.get("key_orders"), dict):
+            live_ids = {e.get("id") for e in cleaned if e.get("id") and not e.get("deleted_at")}
+            routing["key_orders"] = {k: v for k, v in routing["key_orders"].items() if k in live_ids}
         save(accounts_dir, data)
         return [e for e in cleaned if not e.get("deleted_at")]
 
@@ -2583,16 +2603,20 @@ UPSTREAM_DEFAULTS = {
     "device_token_file": "",
     "device_token_intl": False,
     "client_platform": "",
+    "inference_direct": False,
+    "device_token_strict": False,
 }
 
 
 def normalize_client_platform(value):
-    """Normalize upstream.client_platform ('', 'windows'/'default' -> '', 'linux' -> 'linux')."""
+    """Normalize upstream.client_platform ('', 'linux', or 'legacy_279')."""
     raw = str(value or "").strip().lower()
     if raw in ("", "default", "windows", "win32"):
         return ""
     if raw == "linux":
         return "linux"
+    if raw in ("legacy_279", "legacy", "v2.7.9", "2.7.9", "5.11.3"):
+        return "legacy_279"
     return ""
 
 
@@ -2656,6 +2680,14 @@ def validate_upstream_patch(raw):
             if not isinstance(value, bool):
                 raise ValueError("%s must be a boolean" % key)
             out[key] = value
+        elif key == "inference_direct":
+            if not isinstance(value, bool):
+                raise ValueError("%s must be a boolean" % key)
+            out[key] = value
+        elif key == "device_token_strict":
+            if not isinstance(value, bool):
+                raise ValueError("%s must be a boolean" % key)
+            out[key] = value
         elif key == "client_platform":
             if not isinstance(value, str):
                 raise ValueError("%s must be a string" % key)
@@ -2664,8 +2696,10 @@ def validate_upstream_patch(raw):
                 out[key] = ""
             elif norm == "linux":
                 out[key] = "linux"
+            elif norm in ("legacy_279", "legacy", "v2.7.9", "2.7.9", "5.11.3"):
+                out[key] = "legacy_279"
             else:
-                raise ValueError("%s must be '' or 'linux'" % key)
+                raise ValueError("%s must be '', 'linux', or 'legacy_279'" % key)
         else:
             raise ValueError("unknown upstream setting %r" % key)
     return out
@@ -2686,6 +2720,10 @@ def upstream_config(accounts_dir):
                      "body_timeout_by_model_effort"):
             out[key] = _clean_timeout_map(value)
         elif key == "device_token_intl":
+            out[key] = value if isinstance(value, bool) else default
+        elif key == "inference_direct":
+            out[key] = value if isinstance(value, bool) else default
+        elif key == "device_token_strict":
             out[key] = value if isinstance(value, bool) else default
         elif key == "client_platform":
             out[key] = normalize_client_platform(value) if isinstance(value, str) else default
@@ -2789,6 +2827,103 @@ def set_max_payload_mb(accounts_dir, value):
         data["max_payload_mb"] = value
         save(accounts_dir, data)
     return value
+
+
+def context_window_config(accounts_dir):
+    """Global context-window cap + per-model overrides (0/empty = off)."""
+    data = load(accounts_dir)
+    cap = data.get("context_window_cap")
+    try:
+        cap = int(cap) if cap is not None else 0
+    except (TypeError, ValueError):
+        cap = 0
+    if cap < 1000 or cap > 10_000_000:
+        cap = 0
+    overrides = {}
+    raw = data.get("context_window_overrides")
+    if isinstance(raw, dict):
+        for key, value in raw.items():
+            try:
+                value = int(value)
+            except (TypeError, ValueError):
+                continue
+            if str(key).strip() and 1000 <= value <= 10_000_000:
+                overrides[str(key).strip().lower()] = value
+    output_overrides = {}
+    raw = data.get("max_output_overrides")
+    if isinstance(raw, dict):
+        for key, value in raw.items():
+            try:
+                value = int(value)
+            except (TypeError, ValueError):
+                continue
+            if str(key).strip() and 1000 <= value <= 10_000_000:
+                output_overrides[str(key).strip().lower()] = value
+    return {"cap": cap, "overrides": overrides, "output_overrides": output_overrides}
+
+
+def set_context_window_config(accounts_dir, patch):
+    """Validate and persist context-window cap / per-model overrides."""
+    if not isinstance(patch, dict):
+        raise ValueError("context window patch must be an object")
+    with _lock:
+        data = load(accounts_dir)
+        if "cap" in patch:
+            value = patch.get("cap")
+            if value in (None, ""):
+                value = 0
+            if isinstance(value, bool) or not isinstance(value, int) or not (0 <= value <= 10_000_000):
+                raise ValueError("context_window_cap must be 0 (off) or 1000..10000000")
+            if 0 < value < 1000:
+                raise ValueError("context_window_cap must be 0 (off) or 1000..10000000")
+            if value:
+                data["context_window_cap"] = value
+            else:
+                data.pop("context_window_cap", None)
+        if "overrides" in patch:
+            raw = patch.get("overrides")
+            if raw is None:
+                raw = {}
+            if not isinstance(raw, dict):
+                raise ValueError("context_window_overrides must be an object")
+            clean = {}
+            for key, value in raw.items():
+                try:
+                    value = int(value)
+                except (TypeError, ValueError):
+                    raise ValueError("context_window_overrides values must be integers")
+                if not str(key).strip():
+                    continue
+                if not (1000 <= value <= 10_000_000):
+                    raise ValueError("context_window_overrides values must be 1000..10000000")
+                clean[str(key).strip().lower()] = value
+            if clean:
+                data["context_window_overrides"] = clean
+            else:
+                data.pop("context_window_overrides", None)
+        if "output_overrides" in patch:
+            raw = patch.get("output_overrides")
+            if raw is None:
+                raw = {}
+            if not isinstance(raw, dict):
+                raise ValueError("max_output_overrides must be an object")
+            clean = {}
+            for key, value in raw.items():
+                try:
+                    value = int(value)
+                except (TypeError, ValueError):
+                    raise ValueError("max_output_overrides values must be integers")
+                if not str(key).strip():
+                    continue
+                if not (1000 <= value <= 10_000_000):
+                    raise ValueError("max_output_overrides values must be 1000..10000000")
+                clean[str(key).strip().lower()] = value
+            if clean:
+                data["max_output_overrides"] = clean
+            else:
+                data.pop("max_output_overrides", None)
+        save(accounts_dir, data)
+    return context_window_config(accounts_dir)
 
 
 USAGE_DEFAULTS = {
@@ -3342,6 +3477,21 @@ def set_models_only_available(accounts_dir, enabled):
     return enabled
 
 
+def model_name_price_tag(accounts_dir):
+    """Whether /v1/models appends (免费) or (×factor) to each model's name."""
+    return load(accounts_dir).get("model_name_price_tag") is True
+
+
+def set_model_name_price_tag(accounts_dir, enabled):
+    """Persist the model name price-tag toggle. Returns the stored boolean."""
+    enabled = bool(enabled)
+    with _lock:
+        data = load(accounts_dir)
+        data["model_name_price_tag"] = enabled
+        save(accounts_dir, data)
+    return enabled
+
+
 def auto_switch_product(accounts_dir):
     """Whether an upstream 429 may rotate an account's outbound identity.
 
@@ -3647,6 +3797,126 @@ def set_pool_separation_enabled(accounts_dir, enabled):
         data[POOL_SEPARATION_ENABLED_KEY] = enabled
         save(accounts_dir, data)
     return enabled
+
+
+SLOW_MODE_KEY = "slow_mode"
+SLOW_MODE_VALID_REALMS = ("cn", "intl", "codearts", "raccoon")
+SLOW_MODE_MAX_CONCURRENT_CAP = 100
+
+
+def slow_mode_config(accounts_dir):
+    """Return normalized per-channel Slow Mode config.
+
+    Shape:
+      {
+        "enabled": bool,
+        "realms": list[str],          # subset of SLOW_MODE_VALID_REALMS
+        "max_concurrent": int,        # 1..SLOW_MODE_MAX_CONCURRENT_CAP (default 1)
+        "single_connection": bool,    # enforce 1 upstream TCP/TLS conn per account
+        "prefer_expiring": bool,      # pick soonest-expiring credits account first
+        "spread_sessions": bool,      # one account per session (rotate when busy)
+      }
+    """
+    raw = load(accounts_dir).get(SLOW_MODE_KEY)
+    if not isinstance(raw, dict):
+        return {
+            "enabled": False,
+            "realms": [],
+            "max_concurrent": 1,
+            "single_connection": True,
+            "prefer_expiring": False,
+            "spread_sessions": False,
+        }
+    enabled = raw.get("enabled") is True
+    realms = []
+    raw_realms = raw.get("realms")
+    if isinstance(raw_realms, list):
+        for item in raw_realms:
+            name = str(item or "").strip().lower()
+            if name in SLOW_MODE_VALID_REALMS and name not in realms:
+                realms.append(name)
+    raw_max = raw.get("max_concurrent")
+    max_concurrent = 1
+    if not isinstance(raw_max, bool) and raw_max is not None:
+        try:
+            parsed = int(raw_max)
+            max_concurrent = max(1, min(SLOW_MODE_MAX_CONCURRENT_CAP, parsed))
+        except (TypeError, ValueError):
+            max_concurrent = 1
+    single_connection = raw.get("single_connection", True) is not False
+    prefer_expiring = raw.get("prefer_expiring") is True
+    spread_sessions = raw.get("spread_sessions") is True
+    return {
+        "enabled": enabled,
+        "realms": realms,
+        "max_concurrent": max_concurrent,
+        "single_connection": single_connection,
+        "prefer_expiring": prefer_expiring,
+        "spread_sessions": spread_sessions,
+    }
+
+
+def slow_mode_for_realm(accounts_dir, realm):
+    """Return effective Slow Mode state for one channel realm."""
+    cfg = slow_mode_config(accounts_dir)
+    name = str(realm or "").strip().lower()
+    return {
+        "active": bool(cfg["enabled"] and name in cfg["realms"]),
+        "max_concurrent": cfg["max_concurrent"],
+        "single_connection": cfg["single_connection"],
+        "prefer_expiring": cfg["prefer_expiring"],
+        "spread_sessions": cfg["spread_sessions"],
+    }
+
+
+def set_slow_mode(accounts_dir, raw):
+    """Validate and persist a Slow Mode config patch under the settings lock."""
+    if not isinstance(raw, dict):
+        raise ValueError("slow_mode must be an object")
+    unknown = set(raw) - {"enabled", "realms", "max_concurrent", "single_connection", "prefer_expiring", "spread_sessions"}
+    if unknown:
+        raise ValueError("unknown slow_mode field(s): %s" % ", ".join(sorted(unknown)))
+    with _lock:
+        current = slow_mode_config(accounts_dir)
+        if "enabled" in raw:
+            if not isinstance(raw["enabled"], bool):
+                raise ValueError("slow_mode.enabled must be true or false")
+            current["enabled"] = raw["enabled"]
+        if "realms" in raw:
+            raw_realms = raw["realms"]
+            if not isinstance(raw_realms, list):
+                raise ValueError("slow_mode.realms must be a list")
+            cleaned = []
+            for item in raw_realms:
+                if not isinstance(item, str):
+                    raise ValueError("slow_mode.realms entries must be strings")
+                name = item.strip().lower()
+                if name not in SLOW_MODE_VALID_REALMS:
+                    raise ValueError("unsupported slow_mode realm: %s" % name)
+                if name not in cleaned:
+                    cleaned.append(name)
+            current["realms"] = cleaned
+        if "max_concurrent" in raw:
+            val = raw["max_concurrent"]
+            if isinstance(val, bool) or not isinstance(val, int) or not (1 <= val <= SLOW_MODE_MAX_CONCURRENT_CAP):
+                raise ValueError("slow_mode.max_concurrent must be an integer between 1 and %d" % SLOW_MODE_MAX_CONCURRENT_CAP)
+            current["max_concurrent"] = val
+        if "single_connection" in raw:
+            if not isinstance(raw["single_connection"], bool):
+                raise ValueError("slow_mode.single_connection must be true or false")
+            current["single_connection"] = raw["single_connection"]
+        if "prefer_expiring" in raw:
+            if not isinstance(raw["prefer_expiring"], bool):
+                raise ValueError("slow_mode.prefer_expiring must be true or false")
+            current["prefer_expiring"] = raw["prefer_expiring"]
+        if "spread_sessions" in raw:
+            if not isinstance(raw["spread_sessions"], bool):
+                raise ValueError("slow_mode.spread_sessions must be true or false")
+            current["spread_sessions"] = raw["spread_sessions"]
+        data = load(accounts_dir)
+        data[SLOW_MODE_KEY] = current
+        save(accounts_dir, data)
+        return dict(current)
 
 
 RESTRICTION_HOLD_SECONDS_KEY = "restriction_hold_seconds"
@@ -4997,6 +5267,50 @@ def normalize_proxy_url(url):
     return "%s://%s" % (scheme, raw)
 
 
+def is_proxy_api_url(url):
+    """Whether ``url`` looks like an HTTP(S) proxy extraction API endpoint."""
+    return wb_proxy_api.is_proxy_api_url(url)
+
+
+def _clean_slot_api_fields(entry, raw_api_url):
+    """Normalize optional API-extracted dynamic proxy metadata."""
+    raw_ttl = entry.get("api_ttl")
+    api_ttl = wb_proxy_api.DEFAULT_API_TTL
+    if raw_ttl is not None and not isinstance(raw_ttl, bool):
+        try:
+            if isinstance(raw_ttl, float) and not raw_ttl.is_integer():
+                raise ValueError("not an integer")
+            parsed_ttl = (int(raw_ttl.strip())
+                          if isinstance(raw_ttl, str) else int(raw_ttl))
+            if parsed_ttl <= 0:
+                api_ttl = 0
+            else:
+                api_ttl = max(wb_proxy_api.MIN_API_TTL,
+                              min(parsed_ttl, wb_proxy_api.MAX_API_TTL))
+        except (TypeError, ValueError):
+            api_ttl = wb_proxy_api.DEFAULT_API_TTL
+    api_protocol = str(entry.get("api_protocol") or "").strip().lower()
+    if api_protocol not in wb_proxy_api.VALID_PROTOCOLS:
+        api_protocol = ""
+    try:
+        api_refreshed_at = max(0, int(entry.get("api_refreshed_at") or 0))
+    except (TypeError, ValueError):
+        api_refreshed_at = 0
+    try:
+        api_expires_at = max(0, int(entry.get("api_expires_at") or 0))
+    except (TypeError, ValueError):
+        api_expires_at = 0
+    api_error = str(entry.get("api_error") or "").strip()[:300]
+    return {
+        "api_url": raw_api_url,
+        "api_ttl": api_ttl,
+        "api_protocol": api_protocol,
+        "api_refreshed_at": api_refreshed_at,
+        "api_expires_at": api_expires_at,
+        "api_error": api_error,
+    }
+
+
 def _clean_slot_entry(entry, fallback_id=None):
     """Normalize one stored slot; returns None when unusable.
 
@@ -5007,8 +5321,19 @@ def _clean_slot_entry(entry, fallback_id=None):
     """
     if not isinstance(entry, dict):
         return None
-    url = normalize_proxy_url(entry.get("url"))
-    if not url:
+    raw_api_url = str(entry.get("api_url") or "").strip()
+    raw_url = str(entry.get("url") or "").strip()
+    if not raw_api_url and is_proxy_api_url(raw_url):
+        raw_api_url = raw_url
+        raw_url = ""
+    if raw_api_url and not is_proxy_api_url(raw_api_url):
+        raw_api_url = ""
+    if raw_api_url and raw_url and is_proxy_api_url(raw_url):
+        if raw_url != raw_api_url:
+            raw_api_url = raw_url
+        raw_url = ""
+    url = normalize_proxy_url(raw_url) if raw_url else ""
+    if not url and not raw_api_url:
         return None
     slot_id = str(entry.get("id") or "").strip()
     if not slot_id:
@@ -5029,7 +5354,7 @@ def _clean_slot_entry(entry, fallback_id=None):
                 max_accounts = min(parsed_max, 10000)
         except (TypeError, ValueError):
             max_accounts = 0
-    return {
+    cleaned = {
         "id": slot_id,
         "name": str(entry.get("name") or "").strip(),
         "url": url,
@@ -5043,6 +5368,130 @@ def _clean_slot_entry(entry, fallback_id=None):
         "asn": str(entry.get("asn") or "").strip(),
         "probed_at": probed_at,
     }
+    if raw_api_url:
+        cleaned.update(_clean_slot_api_fields(entry, raw_api_url))
+    health_status = str(entry.get("health_status") or "").strip().lower()
+    if health_status in ("healthy", "unhealthy"):
+        cleaned["health_status"] = health_status
+    try:
+        health_fails = max(0, int(entry.get("health_fails") or 0))
+    except (TypeError, ValueError):
+        health_fails = 0
+    if health_fails > 0:
+        cleaned["health_fails"] = health_fails
+    try:
+        health_checked_at = max(0, int(entry.get("health_checked_at") or 0))
+    except (TypeError, ValueError):
+        health_checked_at = 0
+    if health_checked_at > 0:
+        cleaned["health_checked_at"] = health_checked_at
+    health_error = str(entry.get("health_error") or "").strip()[:200]
+    if health_error:
+        cleaned["health_error"] = health_error
+    return cleaned
+
+
+PROXY_HEALTH_KEY = "proxy_health"
+PROXY_FAILOVER_POLICIES = ("none", "other_slot", "other_slot_or_direct", "direct")
+
+
+def proxy_health_config(accounts_dir):
+    """Normalized proxy slot health-check & failover config (default off)."""
+    raw = load(accounts_dir).get(PROXY_HEALTH_KEY)
+    if not isinstance(raw, dict):
+        return {
+            "enabled": False,
+            "interval_seconds": 120,
+            "fail_threshold": 2,
+            "probe_timeout_seconds": 5,
+            "failover_policy": "none",
+        }
+    enabled = raw.get("enabled") is True
+    def _clamp_int(val, default, lo, hi):
+        if isinstance(val, bool) or val is None:
+            return default
+        try:
+            return max(lo, min(hi, int(val)))
+        except (TypeError, ValueError):
+            return default
+    policy = str(raw.get("failover_policy") or "none").strip().lower()
+    if policy not in PROXY_FAILOVER_POLICIES:
+        policy = "none"
+    return {
+        "enabled": enabled,
+        "interval_seconds": _clamp_int(raw.get("interval_seconds"), 120, 30, 3600),
+        "fail_threshold": _clamp_int(raw.get("fail_threshold"), 2, 1, 10),
+        "probe_timeout_seconds": _clamp_int(raw.get("probe_timeout_seconds"), 5, 2, 30),
+        "failover_policy": policy,
+    }
+
+
+def set_proxy_health(accounts_dir, raw):
+    """Validate and persist proxy health-check & failover settings."""
+    if not isinstance(raw, dict):
+        raise ValueError("proxy_health must be an object")
+    allowed = {"enabled", "interval_seconds", "fail_threshold",
+               "probe_timeout_seconds", "failover_policy"}
+    unknown = set(raw) - allowed
+    if unknown:
+        raise ValueError("unknown proxy_health field(s): %s" % ", ".join(sorted(unknown)))
+    with _lock:
+        cur = proxy_health_config(accounts_dir)
+        if "enabled" in raw:
+            if not isinstance(raw["enabled"], bool):
+                raise ValueError("proxy_health.enabled must be true or false")
+            cur["enabled"] = raw["enabled"]
+        for key, lo, hi in (
+            ("interval_seconds", 30, 3600),
+            ("fail_threshold", 1, 10),
+            ("probe_timeout_seconds", 2, 30),
+        ):
+            if key in raw:
+                val = raw[key]
+                if isinstance(val, bool) or not isinstance(val, int) or not (lo <= val <= hi):
+                    raise ValueError("proxy_health.%s must be an integer from %d to %d" % (key, lo, hi))
+                cur[key] = val
+        if "failover_policy" in raw:
+            pol = str(raw["failover_policy"] or "").strip().lower()
+            if pol not in PROXY_FAILOVER_POLICIES:
+                raise ValueError("unsupported proxy_health.failover_policy: %s" % pol)
+            cur["failover_policy"] = pol
+        data = load(accounts_dir)
+        data[PROXY_HEALTH_KEY] = cur
+        save(accounts_dir, data)
+        return dict(cur)
+
+
+def resolve_effective_slot_proxy(slots, slot_id, uid, failover_policy="none",
+                                 fallback_legacy=""):
+    """Resolve runtime proxy URL for one account, honoring slot health & failover.
+
+    Returns ``(resolved_proxy_url, effective_slot_id)``.
+    """
+    enabled_slots = [s for s in (slots or ()) if s.get("enabled") and str(s.get("url") or "").strip()]
+    by_id = {s["id"]: s for s in enabled_slots}
+    slot = by_id.get(slot_id) if slot_id else None
+    if slot is None:
+        return (resolve_proxy_url(fallback_legacy, uid=uid) if fallback_legacy else "", "")
+    if str(slot.get("health_status") or "").strip().lower() != "unhealthy":
+        return (resolve_proxy_url(slot["url"], uid=uid), slot["id"])
+    policy = str(failover_policy or "none").strip().lower()
+    if policy == "none":
+        return (resolve_proxy_url(slot["url"], uid=uid), slot["id"])
+    if policy == "direct":
+        return ("", "")
+    healthy = [
+        s for s in enabled_slots
+        if s["id"] != slot["id"]
+        and str(s.get("health_status") or "").strip().lower() != "unhealthy"
+    ]
+    if healthy:
+        seed = int(hashlib.sha256(str(uid or "").encode("utf-8")).hexdigest()[:8], 16)
+        alt = healthy[seed % len(healthy)]
+        return (resolve_proxy_url(alt["url"], uid=uid), alt["id"])
+    if policy == "other_slot_or_direct":
+        return ("", "")
+    return (resolve_proxy_url(slot["url"], uid=uid), slot["id"])
 
 
 def _next_slot_id(existing):
@@ -5072,11 +5521,15 @@ def proxy_slots(accounts_dir):
     out, seen = [], set()
     for raw in stored:
         entry = _clean_slot_entry(raw)
-        if entry and entry["url"] not in seen:
+        if not entry:
+            continue
+        if not entry.get("api_url"):
+            if entry["url"] in seen:
+                continue
             seen.add(entry["url"])
-            if not entry["id"]:
-                entry["id"] = _next_slot_id(out)
-            out.append(entry)
+        if not entry["id"]:
+            entry["id"] = _next_slot_id(out)
+        out.append(entry)
     return out
 
 
@@ -5093,8 +5546,13 @@ def set_proxy_slots(accounts_dir, slots):
         stored = stored if isinstance(stored, list) else []
 
         seq = _slot_seq(data)
+        prev_by_id = {}
         # Seed from both the incoming and the outgoing list, so an id that is
         # being removed in this very save can never be handed to a new entry.
+        for raw_prev in stored:
+            prev_clean = _clean_slot_entry(raw_prev)
+            if prev_clean and prev_clean["id"]:
+                prev_by_id[prev_clean["id"]] = prev_clean
         for entry in list(stored) + list(slots or []):
             if not isinstance(entry, dict):
                 continue
@@ -5108,12 +5566,33 @@ def set_proxy_slots(accounts_dir, slots):
         cleaned, seen = [], set()
         for raw in slots or []:
             entry = _clean_slot_entry(raw)
-            if not entry or entry["url"] in seen:
+            if not entry:
                 continue
-            seen.add(entry["url"])
+            if not entry.get("api_url"):
+                if entry["url"] in seen:
+                    continue
+                seen.add(entry["url"])
             if not entry["id"] or any(e["id"] == entry["id"] for e in cleaned):
                 seq += 1
                 entry["id"] = "slot-%d" % seq
+            elif entry.get("api_url"):
+                prev = prev_by_id.get(entry["id"])
+                if prev and prev.get("api_url") != entry["api_url"]:
+                    entry["url"] = ""
+                    entry["api_refreshed_at"] = 0
+                    entry["api_expires_at"] = 0
+                    entry["api_error"] = ""
+                    entry["ip"] = ""
+                    entry["country"] = ""
+                    entry["country_code"] = ""
+                    entry["ip_type"] = ""
+                    entry["isp"] = ""
+                    entry["asn"] = ""
+                    entry["probed_at"] = 0
+                    entry["health_status"] = ""
+                    entry["health_fails"] = 0
+                    entry["health_checked_at"] = 0
+                    entry["health_error"] = ""
             cleaned.append(entry)
         data["proxy_slots"] = cleaned
         data["proxy_slot_seq"] = seq
@@ -5121,13 +5600,19 @@ def set_proxy_slots(accounts_dir, slots):
         return cleaned
 
 
-def update_proxy_slot(accounts_dir, slot_id, fields, defaults=None):
+def update_proxy_slot(accounts_dir, slot_id, fields, defaults=None, expected_url=None,
+                      expected_api_url=None):
     """Merge `fields` into one stored slot; returns the merged copy, or None.
 
     Both the read and the write happen under the store lock. A plain
     read-modify-write from the caller would race with a panel save and write
     back a list that no longer matches what is on disk, silently reverting
     whatever the other writer changed.
+
+    When `expected_url` is supplied, the write is skipped if the slot's URL
+    changed while an asynchronous probe was running.
+    `expected_api_url` applies the same guard when an extraction URL is
+    replaced while a refresh is in flight.
 
     `defaults` are applied only to fields that are still empty at write time,
     so a value the operator typed while the caller was working is never
@@ -5140,6 +5625,14 @@ def update_proxy_slot(accounts_dir, slot_id, fields, defaults=None):
         out, found = [], None
         for entry in proxy_slots(accounts_dir):
             if entry["id"] == slot_id and found is None:
+                if (expected_url is not None
+                        and str(entry.get("url") or "").strip()
+                        != str(expected_url).strip()):
+                    return None
+                if (expected_api_url is not None
+                        and str(entry.get("api_url") or "").strip()
+                        != str(expected_api_url).strip()):
+                    return None
                 entry = dict(entry)
                 entry.update(fields)
                 for key, value in (defaults or {}).items():
@@ -5184,6 +5677,48 @@ def find_proxy_slot(accounts_dir, slot_id):
         if entry["id"] == slot_id:
             return entry
     return None
+
+
+# ------------------------------------------------------------------
+# 路由阶段顺序（动态加载；只改可调阶段的相对顺序）
+# ------------------------------------------------------------------
+ROUTING_KEY = "routing"
+
+
+def routing_config(accounts_dir):
+    """Return normalized `{order, key_orders}` for the routing control center."""
+    raw = load(accounts_dir).get(ROUTING_KEY)
+    return wb_routing_order.parse_settings_routing(raw)
+
+
+def validate_routing_patch(raw):
+    """Validate an incoming `routing` patch dict for `/settings/save`."""
+    return wb_routing_order.validate_patch(raw)
+
+
+def set_routing_config(accounts_dir, patch):
+    """Persist validated `routing` fields and return the normalized config."""
+    clean = validate_routing_patch(patch)
+    with _lock:
+        data = load(accounts_dir)
+        cur = routing_config(accounts_dir)
+        if "order" in clean:
+            cur["order"] = clean["order"]
+        if "key_orders" in clean:
+            cur["key_orders"] = clean["key_orders"]
+        data[ROUTING_KEY] = cur
+        save(accounts_dir, data)
+    return cur
+
+
+def routing_order(accounts_dir, key_id=None):
+    """Return the effective stage order for one request (global or per-key)."""
+    return wb_routing_order.order_for(routing_config(accounts_dir), key_id)
+
+
+def routing_status(accounts_dir):
+    """Validity of the stored routing config (surfaced in the panel)."""
+    return wb_routing_order.diagnose(load(accounts_dir).get(ROUTING_KEY))
 
 
 # ------------------------------------------------------------------

@@ -1,3 +1,42 @@
+## v2.9.8
+
+- **`v2.7.9` 经典画像一键开关（`upstream.client_platform = "legacy_279"`，覆盖 CN 桌面端 + CN CLI，Python + Go + UI）**：保留新版全部功能同时将 CN 桌面端还原为 `5.11.3 / CLI 2.176.0`、将 CN `product=cli` 还原为 `CLI/2.168.2 / SDK 6.25.0`，统一走 `copilot.tencent.com`、省略 `extra_vars` / `X-Device-Token` / `X-Device-Token-Error`（桌面端同时省略 `cache_retention` 与 gzip，CLI 保留 `cache_retention: "long"` 与 gzip）；并修复 Linux `5.11.8` 模式下 `harnessVersion` 仍写成 `2.185.0` 的不一致（统一为 `2.176.0`）。
+- **CN 设备令牌严格门禁（`upstream.device_token_strict`，解决 #306，默认关闭）**：开启后若普通 CN 账号缺少 `X-Device-Token` 或推送令牌过期超过 300s，在出站前返回 HTTP `503` 且不冷却账号；自动豁免 `legacy_279`、`linux`、`intl`、企业号与静态 API Key。
+- **`/v1/models` 补充免费/倍率元数据 + 可选名称标倍率（解决 #310，Python + Go + UI）**：常驻返回 `is_free` / `isFree`、`price_factor` / `priceFactor`，并新增默认关闭的 `model_name_price_tag` 开关（开启后在 `name` 末尾追加 `(免费)` / `(×0.21)`）。
+- **账号校验能力 5 件套（整合 PR #304，Python + Go 续期对齐 + 面板）**：新增 `refreshExpiresAt` 跟踪与本地过期预检、`/v2/plugin/account(s)` 上游账号信息校验与 `POST /accounts/validate`、设备码登录 `/v2/plugin/device/auth/code`、Web 会话 Cookie（`wb_web_session.py`，0600 存储、排除备份），以及 `workbuddy-desktop.*.info` 备份导入；新增 `tests/_test_account_validation_extra.py` 与 Go `account_validation_test.go`。
+- **慢速模式新增可选子模式「一账号一会话」（`slow_mode.spread_sessions`，整合 PR #309，默认关闭）**：默认保持原有「单账号锁定排队等待」不变；开启后首选账号满载时将新会话分流至下一个空闲健康账号并保留会话亲和性，仅全部可用账号占满时才排队等待/报繁忙。
+- **测试**：全套 **435 个套件（324 Python + 111 JS）** 与 Go 4/4 包全量测试全部通过。
+
+## v2.9.7
+
+- **API Key 三档号池隔离（`pool_scope`: `""` / `"media"` / `"all"`，Python + Go + 面板 UI）**：默认 `""` 仅返回聊天模型；`"media"` 仅返回对应渠道媒体模型、生图/生视频强制路由至媒体池账号并拒绝聊天路由（403）；`"all"` 合并返回聊天与媒体模型，方便无限画布等单 Key 场景；新增 `tests/_test_api_key_pool_scope.py`、`tests/_test_api_key_pool_scope_ui.js` 与 Go `key_pool_scope_test.go`。
+- **推理直连分流（`upstream.inference_direct`，Python + Go + 面板 UI）**：新增 `upstream.inference_direct` 开关（默认关闭），开启后聊天/媒体推理请求直连上游降延迟，登录/刷新/签到/积分等账号任务仍走账号绑定代理槽；新增 `gateway/cmd/wb-gateway/inference_direct_test.go`。
+- **Linux `5.11.8` 模式登录与目录请求头全链路对齐**：修复开启 `cn_linux` 时 `poll_login` 与 `/v3/config` 目录拉取仍混用 Windows `5.13.2` UA 或重发 `X-Device-Token` 的问题，确保登录、换令牌、目录刷新与对话全程身份一致。
+- **后台 `/v3/config` 目录刷新 401/12153 隔离与候选轮换**：新增 `AccountPool.representative_candidates` 最多顺延尝试 5 个候选账号，对确认吊销（`12153` / `revoked`）标 `token_expired` 落盘隔离，对瞬时 401 使用 300 秒目录级跳过缓存避免空刷死号且不影响健康聊天调度；新增 `tests/_test_linux_login_catalog_and_inference_direct.py`。
+- **上下文窗口与最大输出可配置 + camelCase 字段（整合 PR #302，修复 #299）**：Python + Go `/v1/models` 补齐 `maxInputTokens` / `maxOutputTokens` 与 `context_length_default` / `max_output_tokens_default`；新增 `context_window_cap`、`context_window_overrides`、`max_output_overrides` 设置与模型清单下拉切换，并修正模型来源横幅压缩问题。
+- **Go 内核放行 Hermes 消息级 `token_count` 提示字段（修复 #298）**：在 `deep_protocol.go` 的 `protocolChatMessageHints` 中按数值校验放行且不转发上游，解决 Hermes 工具调用后下一轮 400 中断问题。
+- **网页工具 follow-up 路由透传 & 路由统计 GET 入口（整合 PR #300 + #295）**：`follow_up_with_tool_results()` 补齐 `allowed_models` / `routing_order` 参数防按 Key 路由触发 502；补齐 `GET /settings/routing/stats` 路由修复 24 小时统计 404。
+- **慢速模式排队超时与动态代理换 IP 健康状态同步（整合 PR #296 + #297）**：Python 慢速模式排队改用 `CHAT_SLOT_WAIT_SECONDS`（默认 30s）并在锁定号失效时立即重选，CodeArts / 小浣熊复用锁定号校验 `has_model()`；API 动态代理换 IP / 改提取链接清除旧出口 `health_*` 并增加 CAS 防陈旧结果回写。
+- **测试**：全套 **434 个套件（323 Python + 111 JS）** 与 Go 4/4 包全量测试全部通过。
+
+## v2.9.6
+
+- **慢速模式 + 临期账号优先（Python + Go + 面板 UI）**：新增 `slow_mode` 设置，支持按渠道（`cn` / `intl` / `codearts` / `raccoon`）锁定单健康账号、单连接、支持自定义单账号并发上限（`1–100`，默认 `1`），繁忙时排队等待不拉起第二个号（且不阻塞其他渠道）；仅在当前账号触发限流/冷却/额度耗尽/401/不可用时才顺延切换；可选 `prefer_expiring` 在首次选号/切号时优先挑积分最早到期的账号；新增 `tests/_test_slow_mode.py`、`tests/_test_slow_mode_ui.js` 与 Go `slow_mode_test.go`。
+- **代理槽定时健康探活与故障自动转移（#288）**：新增 `backend/wb_proxy_health.py`（已登记 `release/portable.txt`）与 `proxy_health` 设置，支持定时探活、连续失败达阈值标记为「异常」、按策略（`none` / `other_slot` / `other_slot_or_direct` / `direct`）自动转移并在恢复后自动切回原槽；新增 `POST /proxy/slots/health-check` 与面板探活条；新增 `tests/_test_proxy_health_failover.py`。
+- **OAuth 登录防 12153 与并发加固（整合 PR #289 + #290）**：未开启 `session_heartbeat` 时 `auth/state` 不再发送桌面设备在线头（`X-Device-Id` / `X-Channel-Device-Id` / `X-Device-Name`）；`poll_login` 换 token 显式 `retries=1`、入池后立即 `pop(state)`；目录模式缺 `default.txt` 时登录兜底借用 30 分钟内新鲜 `<uid>.txt`；前端 `pollLogin` 增加 60s 窗口去重与代际标记防竞态。
+- **路由调度中心（整合 PR #291）**：新增 `backend/wb_routing_order.py` 与 Go `realmFirst` 支持，支持全局与按 Key 自定义 `model_fallback` / `realm_fallback` 优先级顺序、只读试算 `POST /settings/routing/preview`、24h 统计与一级「路由调度」页面。
+- **设置页主题/布局一致与动态计数（整合 PR #292）**：统一传统与 `next` 布局 `data-cat` / `data-settings-group`，移除写死计数改为动态统计，补充 `CONTRIBUTING.md` 约束与 `tests/_test_settings_theme_parity.js`。
+- **测试**：全套 **431 个套件（321 Python + 110 JS）** 与 Go 4/4 包全量测试全部通过。
+
+## v2.9.5
+
+- **原生 API 提取型动态代理槽**：新增纯标准库 `backend/wb_proxy_api.py`（已登记 `release/portable.txt`），代理槽可直接粘贴 91HTTP / JSON / 文本列表等提取链接并自动切换为「API 动态」模式；支持保存自动首提、一键「换 IP」、按 TTL 定时刷新（空闲未绑定槽位跳过自动刷新避免消耗额度）、HTTP 407 与连接异常异步轮换（15s 冷却）、失败退避并保留旧可用 IP、默认脱敏敏感参数与提取代理密码；Go 网关兼容 `api_*` 元数据且未提取前不回退直连；新增 `tests/_test_proxy_api_slots.py`、`tests/_test_proxy_api_ui.js` 与 Go `TestDiskAccountsApiDynamicProxySlot`。
+- **P0 积分单位与切片包记账修复**：`backend/wb_accounts.py` 与 Go `gateway/cmd/wb-gateway/disk_settings_schedule.go` 支持积分单位识别与 NaN/Inf/负数清洗；CN 详细与回退路径按 `AccountId` 去重，将非积分包（如 `point`）移出 credits 总额并记录到 `resource_points_remain`，暴露 `daily_slice_packages`（`CapacityType == 4`），到期计算跳过非积分包；新增 `tests/_test_credit_unit_and_slice_packages.py`。
+- **P1 稳定性、调度与协议对齐**：
+  - **存储、签到与刷新**：Python/Go 全量 SQLite 锁超时统一提升至 30s；签到安全封禁持久化至北京时间次日零点；非吊销刷新指数退避（60→960s，同原因 6 次/总计 12 次）与在途成功时间戳防回写；注销/吊销持有保护与 active desktop client UID 跳过；登录限流（池 8/min、同 UID 3/30min）；调度器优先处理 `auth_failed_401` 与 1 小时内到期账号；禁用账号跳过积分请求与探测；JWT-only 企业判断修复；CN 自动切换产品排除 `cli`；不确定刷新继承校验 refresh/access token 均未变。
+  - **工具、流式与端点**：全模型内联工具 schema、DSML `string="false"` 解码与竖线归一化、`<thinking>` 提取/流式拆分与 reasoning echo 清理、`11128` 裸文本消毒、`11153` 末尾工具消息修复（追加空 assistant 并按账号+模型记忆重试一次）、正常流终止 `[DONE]` 修正；Go 限制持有返回明确 429 + `Retry-After` 且裸 500 不误记冷却；CN Linux 身份与 `www.workbuddy.cn` 端点对齐。
+- **测试**：全套 **425 个套件（318 Python + 107 JS）** 与 Go 4/4 包全量测试全部通过。
+
 ## v2.9.4
 
 - **账号表表头多选筛选（WPS / Excel 风格）**：为 WorkBuddy（`档位 / 标签 / 调用 / 状态 / 任务 / 活动 / 出口`）、CodeArts（`状态 / 出口 / 签到`）与小浣熊（`标签 / 状态 / 活动 / 出口`）三张账号表添加表头漏斗多选筛选（列内 OR、跨列 AND、联动计数、保留 0 命中已选项、搜索/全选/反选/清空/仅选），点击漏斗不触发排序且保持 `th.textContent` 清洁；新增 `tests/_test_account_col_filter.js`。

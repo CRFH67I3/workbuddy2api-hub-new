@@ -247,6 +247,102 @@ def web_origin_for(realm):
     return WEB_ORIGIN_CN if str(realm or "").lower() == "cn" else WEB_ORIGIN
 
 
+def _plugin_account_dict(payload):
+    """Best-effort unwrap of /v2/plugin/account response shapes."""
+    if not isinstance(payload, dict):
+        return {}
+    data = payload.get("data")
+    if isinstance(data, dict):
+        for key in ("account", "user", "profile", "userInfo", "accountInfo"):
+            nested = data.get(key)
+            if isinstance(nested, dict):
+                return nested
+        return data
+    if isinstance(payload.get("account"), dict):
+        return payload["account"]
+    return payload
+
+
+def _plugin_account_view(info):
+    """Only identity fields; never expose credentials or unrelated PII."""
+    if not isinstance(info, dict):
+        return {}
+    def pick(*keys):
+        for key in keys:
+            value = info.get(key)
+            if isinstance(value, (str, int, float)) and str(value).strip():
+                return str(value).strip()
+        return ""
+    return {
+        "uid": pick("uid", "userId", "user_id", "accountUid", "account_uid"),
+        "nickname": pick("nickname", "nickName", "name", "displayName"),
+        "enterpriseId": pick("enterpriseId", "enterprise_id", "tenantId"),
+        "departmentFullName": pick("departmentFullName", "department", "departmentName"),
+        "oneidAccountId": pick("oneidAccountId", "oneid_account_id"),
+        "idp": pick("idp", "idpName"),
+    }
+
+
+def fetch_upstream_account(account, timeout=15):
+    """Query /v2/plugin/account and validate its uid against the local account."""
+    cfg = get_realm_config(getattr(account, "realm", "cn"))
+    headers = dict(account.headers(purpose="billing"))
+    payload = http_json(
+        cfg["chat_upstream"] + PLUGIN_ACCOUNT_PATH,
+        method="GET", headers=headers, timeout=timeout, retries=1,
+        proxy=getattr(account, "proxy", ""),
+    )
+    code = payload.get("code") if isinstance(payload, dict) else None
+    info = _plugin_account_view(_plugin_account_dict(payload))
+    upstream_uid = info.get("uid") or ""
+    ok = code in (0, None, "0")
+    return {
+        "ok": bool(ok and upstream_uid),
+        "uid": getattr(account, "uid", ""),
+        "upstreamUid": upstream_uid,
+        "matches": bool(upstream_uid and upstream_uid == getattr(account, "uid", "")),
+        "nickname": info.get("nickname") or "",
+        "enterpriseId": info.get("enterpriseId") or "",
+        "departmentFullName": info.get("departmentFullName") or "",
+        "oneidAccountId": info.get("oneidAccountId") or "",
+        "idp": info.get("idp") or "",
+        "error": "" if ok else "upstream code %s: %s" % (code, payload.get("msg") if isinstance(payload, dict) else ""),
+    }
+
+
+def fetch_upstream_accounts(account, timeout=15):
+    """Query /v2/plugin/accounts and return sanitized identity rows."""
+    cfg = get_realm_config(getattr(account, "realm", "cn"))
+    headers = dict(account.headers(purpose="billing"))
+    payload = http_json(
+        cfg["chat_upstream"] + PLUGIN_ACCOUNTS_PATH,
+        method="GET", headers=headers, timeout=timeout, retries=1,
+        proxy=getattr(account, "proxy", ""),
+    )
+    data = payload.get("data") if isinstance(payload, dict) else None
+    rows = []
+    if isinstance(data, list):
+        rows = data
+    elif isinstance(data, dict):
+        for key in ("accounts", "list", "items", "rows"):
+            if isinstance(data.get(key), list):
+                rows = data[key]
+                break
+    elif isinstance(payload, dict) and isinstance(payload.get("accounts"), list):
+        rows = payload["accounts"]
+    out = []
+    for row in rows:
+        view = _plugin_account_view(_plugin_account_dict(row) if isinstance(row, dict) else {})
+        if view.get("uid") or view.get("nickname"):
+            out.append(view)
+    return {
+        "ok": bool(payload.get("code") in (0, None, "0") if isinstance(payload, dict) else False),
+        "uid": getattr(account, "uid", ""),
+        "accounts": out,
+        "present": any(row.get("uid") == getattr(account, "uid", "") for row in out),
+    }
+
+
 def fetch_account_profile(account, timeout=15):
     """Web-console account profile -> (uid, nickname), nothing else.
 
@@ -362,7 +458,7 @@ def _refresh_before_send(exc):
                                                         wb_upstream_pool.RefreshNotSent)))
 
 
-def urlopen(req, timeout=30, proxy=""):
+def urlopen(req, timeout=30, proxy="", single_connection=False):
     """urlopen honouring an optional per-account proxy, over a keep-alive pool.
 
     urllib 的 AbstractHTTPHandler.do_open 会写死 Connection: close，每个请求都得
@@ -385,6 +481,9 @@ def urlopen(req, timeout=30, proxy=""):
             "keepalive_disabled", "TLS bridge requires WB_UPSTREAM_KEEPALIVE to be enabled")
     if wb_upstream_pool.enabled():
         try:
+            if single_connection:
+                return wb_upstream_pool.urlopen(
+                    req, timeout=timeout, proxy=proxy, single_connection=True)
             return wb_upstream_pool.urlopen(req, timeout=timeout, proxy=proxy)
         except wb_upstream_pool.PoolBypass as exc:
             if bridge_required:
@@ -491,9 +590,12 @@ REALM_CONFIGS = {
 }
 
 AUTH_STATE_PATH = "/v2/plugin/auth/state"
+DEVICE_AUTH_CODE_PATH = "/v2/plugin/device/auth/code"
 AUTH_TOKEN_PATH = "/v2/plugin/auth/token"
 LOGIN_ACCOUNT_PATH = "/v2/plugin/login/account"
 REFRESH_PATH = "/v2/plugin/auth/token/refresh"
+PLUGIN_ACCOUNT_PATH = "/v2/plugin/account"
+PLUGIN_ACCOUNTS_PATH = "/v2/plugin/accounts"
 AUTH_SESSIONS_REPORT_PATH = "/v2/plugin/auth/sessions/report"
 AUTH_SESSIONS_HEARTBEAT_PATH = "/v2/plugin/auth/sessions/heartbeat"
 SESSION_HEARTBEAT_MIN_SERVER_SEC = 10
@@ -1491,6 +1593,9 @@ def account_device_token_status(accounts_dir, account):
     blocked_reason = ""
     if not allowed:
         blocked_reason = "intl_disabled"
+    elif wb_identity.cn_legacy_279_enabled(accounts_dir, realm, product):
+        allowed = False
+        blocked_reason = "legacy_279"
 
     now = time.time()
     effective_source = "none"
@@ -1500,7 +1605,9 @@ def account_device_token_status(accounts_dir, account):
     stale = False
     hint = ""
 
-    if not allowed:
+    if blocked_reason == "legacy_279":
+        hint = "v2.7.9 经典兼容模式已启用（5.11.3），出站省略 X-Device-Token"
+    elif not allowed:
         hint = "国际版默认关闭 X-Device-Token（upstream.device_token_intl=false）"
     else:
         try:
@@ -1569,6 +1676,32 @@ def account_device_token_status(accounts_dir, account):
         "has_account_saved": has_account_saved,
         "hint": hint,
     }
+
+
+def device_token_gate_block_reason(accounts_dir, account):
+    """Return a non-empty reason if strict CN device-token gating blocks this request."""
+    if not accounts_dir or account is None:
+        return ""
+    try:
+        cfg = wb_settings.upstream_config(accounts_dir)
+    except Exception:
+        return ""
+    if not cfg.get("device_token_strict"):
+        return ""
+    if getattr(account, "realm", "") != "cn":
+        return ""
+    if getattr(account, "is_api_key", False) or getattr(account, "enterprise_id", ""):
+        return ""
+    product = str(getattr(account, "product", "") or "workbuddy").strip()
+    if (wb_identity.cn_linux_client_enabled(accounts_dir, "cn", product)
+            or wb_identity.cn_legacy_279_enabled(accounts_dir, "cn", product)):
+        return ""
+    st = account_device_token_status(accounts_dir, account)
+    if not st.get("ready"):
+        return "CN account missing X-Device-Token (device_token_strict=true)"
+    if st.get("stale"):
+        return "CN pushed X-Device-Token is stale (>300s, device_token_strict=true)"
+    return ""
 
 
 def next_local_4am(now=None):
@@ -2101,6 +2234,12 @@ class Account(object):
         self.enterprise_id = str(data.get("enterpriseId") or "")
         self.access_token = token
         self.refresh_token = str(data.get("refreshToken") or "")
+        # Refresh token 自己的过期时间（秒）。上游在登录/续期响应里可能给
+        # refreshExpiresAt / refresh_expires_at（毫秒或秒）。保存它以后，
+        # 续期前就能知道 refresh token 已过期，不必等上游回 12153。
+        self.refresh_expires_at = normalize_epoch(
+            data.get("refreshExpiresAt") or data.get("refresh_expires_at")
+        ) or 0
         self.device_token = str(
             data.get("deviceToken") or data.get("device_token") or ""
         ).strip()
@@ -2428,6 +2567,7 @@ class Account(object):
             "accessToken": self.access_token,
             "refreshToken": self.refresh_token,
             "expiresAt": self.expires_at,
+            "refreshExpiresAt": self.refresh_expires_at,
             "addedAt": self.added_at,
             "source": self.source,
             # 静态 API Key 账号：面板据此渲染「API Key」标签并隐藏签到/任务，
@@ -2587,8 +2727,12 @@ class Account(object):
             self._throttle_snapshot(now)
         with self._throttle_lock:
             balance_until = float(self.balance_until or 0.0)
+        refresh_expired = bool(
+            (not self.is_api_key) and self.refresh_expires_at
+            and self.refresh_expires_at <= now
+        )
         is_non_renewable = (not self.is_api_key) and (
-            not self.refresh_token or bool(self.refresh_revoked)
+            not self.refresh_token or bool(self.refresh_revoked) or refresh_expired
         )
         access_token_left_seconds = (
             None if (self.is_api_key or not exp) else max(0, int(exp - now))
@@ -2614,6 +2758,8 @@ class Account(object):
             "proxySlot": self.proxy_slot,
             "proxy": self.proxy,
             "expiresAt": exp,
+            "refreshExpiresAt": self.refresh_expires_at,
+            "refreshExpired": refresh_expired,
             "expiresIn": "expired" if is_token_expired else (_human_delta(exp - time.time()) if exp else None),
             "accessTokenLeftSeconds": access_token_left_seconds,
             "tokenExpired": is_token_expired,
@@ -2742,12 +2888,17 @@ class Account(object):
         }
         domain = str(self.domain or cfg.get("domain") or "").strip()
         if self.realm == "cn" and domain in ("", "copilot.tencent.com", "www.workbuddy.cn", "www.codebuddy.cn"):
-            domain = wb_identity.endpoint_for(self.realm, self.product)[1]
+            domain = wb_identity.endpoint_for(self.realm, self.product, accounts_dir=accounts_dir)[1]
         if domain:
             headers["X-Domain"] = domain
         cn_linux = wb_identity.cn_linux_client_enabled(accounts_dir, self.realm, self.product)
+        cn_legacy = wb_identity.cn_legacy_279_enabled(accounts_dir, self.realm, self.product)
         headers.update(wb_identity.desktop_client_headers(self.realm, accounts_dir=accounts_dir))
-        if cn_linux:
+        if cn_legacy:
+            headers["User-Agent"] = "WorkBuddy/" + wb_identity.desktop_version(self.realm, accounts_dir=accounts_dir)
+            headers.pop("X-Device-Token", None)
+            headers.pop("X-Device-Token-Error", None)
+        elif cn_linux:
             headers["User-Agent"] = "WorkBuddy/" + wb_identity.desktop_version(self.realm, accounts_dir=accounts_dir)
             headers["X-Device-Token-Error"] = wb_identity.LINUX_DEVICE_TOKEN_ERROR
         elif device_token_allowed_for_realm(accounts_dir, self.realm):
@@ -2984,6 +3135,32 @@ class Account(object):
         return {"ok": True, "used": data.get("credit"),
                 "limit": data.get("limitNum"),
                 "cycle_end": data.get("cycleEndTime")}
+
+    def validate_upstream_account(self, timeout=15):
+        """Upstream account-info validation (/v2/plugin/account)."""
+        try:
+            return fetch_upstream_account(self, timeout=timeout)
+        except Exception as exc:
+            return {"ok": False, "uid": self.uid, "upstreamUid": "",
+                    "matches": False, "error": str(exc)[:200]}
+
+    def validate_upstream_accounts(self, timeout=15):
+        """Upstream account-list validation (/v2/plugin/accounts)."""
+        try:
+            return fetch_upstream_accounts(self, timeout=timeout)
+        except Exception as exc:
+            return {"ok": False, "uid": self.uid, "accounts": [], "present": False,
+                    "error": str(exc)[:200]}
+
+    def web_session_login(self, timeout=15):
+        """Fetch and store the web-console session cookie for this account."""
+        import wb_web_session
+        return wb_web_session.refresh_web_session(self, timeout=timeout)
+
+    def web_session_validate(self, timeout=15):
+        """Validate the stored web-console session cookie."""
+        import wb_web_session
+        return wb_web_session.validate_web_session(self, timeout=timeout)
 
     @property
     def refresh_revocation_confirmed(self):
@@ -3868,16 +4045,26 @@ class Account(object):
                     headers["X-API-Key"] = self.access_token
                 # 国内版默认发送设备 token，国际版默认关闭（可通过
                 # upstream.device_token_intl=true 显式开启）；CLI 2.192.0+ 同样发送。
-                device_token = (
-                    self._device_token()
-                    if device_token_allowed_for_realm(accounts_dir, self.realm)
-                    else ""
-                )
-                if device_token:
-                    headers["X-Device-Token"] = device_token
+                cn_legacy_media = wb_identity.cn_legacy_279_enabled(accounts_dir, self.realm, product)
+                cn_linux_media = wb_identity.cn_linux_client_enabled(accounts_dir, self.realm, product)
+                if cn_legacy_media:
+                    headers.pop("X-Device-Token", None)
+                    headers.pop("X-Device-Token-Error", None)
+                elif cn_linux_media:
+                    headers.pop("X-Device-Token", None)
+                    headers["X-Device-Token-Error"] = wb_identity.LINUX_DEVICE_TOKEN_ERROR
+                else:
+                    device_token = (
+                        self._device_token()
+                        if device_token_allowed_for_realm(accounts_dir, self.realm)
+                        else ""
+                    )
+                    if device_token:
+                        headers["X-Device-Token"] = device_token
                 return headers
             cn_linux = wb_identity.cn_linux_client_enabled(accounts_dir, self.realm, self.product)
-            cn_domain = (wb_identity.endpoint_for(self.realm, self.product)[1]
+            cn_legacy = wb_identity.cn_legacy_279_enabled(accounts_dir, self.realm, self.product)
+            cn_domain = (wb_identity.endpoint_for(self.realm, self.product, accounts_dir=accounts_dir)[1]
                          if self.realm == "cn" else "")
             billing_domain = self.domain or cfg["domain"]
             if self.realm == "cn" and billing_domain in ("", "copilot.tencent.com", "www.workbuddy.cn", "www.codebuddy.cn"):
@@ -3912,7 +4099,12 @@ class Account(object):
             if wb_identity.normalize_product(self.product) == wb_identity.PRODUCT_DESKTOP:
                 headers.update(wb_identity.desktop_client_headers(self.realm, accounts_dir=accounts_dir))
             cn_linux = wb_identity.cn_linux_client_enabled(accounts_dir, self.realm, self.product)
-            if cn_linux:
+            cn_legacy = wb_identity.cn_legacy_279_enabled(accounts_dir, self.realm, self.product)
+            if cn_legacy:
+                headers["User-Agent"] = "WorkBuddy/" + wb_identity.desktop_version(self.realm, accounts_dir=accounts_dir)
+                headers.pop("X-Device-Token", None)
+                headers.pop("X-Device-Token-Error", None)
+            elif cn_linux:
                 headers["User-Agent"] = wb_identity.desktop_ua(self.realm, accounts_dir=accounts_dir)
                 headers["X-Device-Token-Error"] = wb_identity.LINUX_DEVICE_TOKEN_ERROR
                 headers.pop("X-Device-Token", None)
@@ -3930,6 +4122,7 @@ class Account(object):
             return headers
 
         cn_linux = wb_identity.cn_linux_client_enabled(accounts_dir, self.realm, self.product)
+        cn_legacy = wb_identity.cn_legacy_279_enabled(accounts_dir, self.realm, self.product)
         identity_private_data = (
             wb_settings.identity_private_data(accounts_dir)
             if accounts_dir else wb_settings.IDENTITY_PRIVATE_DATA_DEFAULT
@@ -3957,7 +4150,8 @@ class Account(object):
             accounts_dir=accounts_dir,
         )
         if self.is_cli_identity() or (
-                self.product == wb_identity.PRODUCT_DESKTOP
+                not cn_legacy
+                and self.product == wb_identity.PRODUCT_DESKTOP
                 and wb_identity.desktop_chat_compat_enabled(accounts_dir)):
             # Opt-in desktop chat uses the SDK profile, not the billing web profile.
             # 官方 CLI 的 chat 请求由 OpenAI Node SDK 发出：浏览器头一个都没有
@@ -3977,6 +4171,10 @@ class Account(object):
                 "Accept-Language": "en-US" if self.realm == "intl" else "zh-CN",
             }
         headers.update(identity)
+        if cn_legacy:
+            headers.pop("X-Device-Token", None)
+            headers.pop("X-Device-Token-Error", None)
+            return headers
         cn_linux = wb_identity.cn_linux_client_enabled(accounts_dir, self.realm, self.product)
         if cn_linux:
             headers.pop("X-Device-Token", None)
@@ -4124,6 +4322,20 @@ class Account(object):
             self.token_expired = True
             self._set_last_error("no refresh token; sign in again")
             return False
+        if self.refresh_expires_at and self.refresh_expires_at <= time.time():
+            # 不再把已经过期的 refresh token 送给上游（那只会拿到 12153 并
+            # 污染 lastAuthError）；本地直接判定需要重新登录。
+            self.last_auth_error = "refresh token expired; sign in again"
+            self.last_auth_error_at = time.time()
+            if not self.expires_at or self.expires_at <= time.time():
+                self.token_expired = True
+            self._set_last_error("refresh token expired; sign in again")
+            if self.path and os.path.isdir(os.path.dirname(self.path)):
+                try:
+                    self.save(os.path.dirname(self.path))
+                except Exception:
+                    pass
+            return False
         if self._uncertain_refresh:
             if self._uncertain_refresh == self._refresh_digest():
                 self._set_last_error(self.last_auth_error)
@@ -4138,6 +4350,7 @@ class Account(object):
         accounts_dir = (getattr(self, "accounts_dir", "")
                         or (os.path.dirname(self.path) if self.path else ""))
         cn_linux = wb_identity.cn_linux_client_enabled(accounts_dir, self.realm, self.product)
+        cn_legacy = wb_identity.cn_legacy_279_enabled(accounts_dir, self.realm, self.product)
         if cn_linux:
             url = "https://www.workbuddy.cn" + REFRESH_PATH
         else:
@@ -4145,7 +4358,7 @@ class Account(object):
         cn_origin = "https://www.workbuddy.cn" if self.realm == "cn" else cfg["origin"]
         domain_hdr = self.domain or cfg["domain"]
         if self.realm == "cn" and domain_hdr in ("", "copilot.tencent.com", "www.workbuddy.cn", "www.codebuddy.cn"):
-            domain_hdr = wb_identity.endpoint_for(self.realm, self.product)[1]
+            domain_hdr = wb_identity.endpoint_for(self.realm, self.product, accounts_dir=accounts_dir)[1]
         headers = {
             "Content-Type": "application/json",
             "Accept": "application/json, text/plain, */*",
@@ -4163,8 +4376,12 @@ class Account(object):
         if self.enterprise_id:
             headers["X-Enterprise-Id"] = self.enterprise_id
         headers.update(wb_identity.desktop_client_headers(self.realm, accounts_dir=accounts_dir))
-        headers.update(wb_identity.trace_headers(with_parent=(wb_identity.desktop_chat_compat_enabled(accounts_dir) or cn_linux)))
-        if cn_linux:
+        headers.update(wb_identity.trace_headers(with_parent=(not cn_legacy and (wb_identity.desktop_chat_compat_enabled(accounts_dir) or cn_linux))))
+        if cn_legacy:
+            headers["User-Agent"] = "WorkBuddy/" + wb_identity.desktop_version(self.realm, accounts_dir=accounts_dir)
+            headers.pop("X-Device-Token", None)
+            headers.pop("X-Device-Token-Error", None)
+        elif cn_linux:
             # Linux 官方刷新由 CLI 进程发起：不带 X-Device-Token 也不带 X-Device-Token-Error，
             # 也不带浏览器/trace 头，改打官方 Linux 刷新主机并补 X-Request-ID。
             headers["User-Agent"] = wb_identity.desktop_ua(self.realm, accounts_dir=accounts_dir)
@@ -4261,6 +4478,11 @@ class Account(object):
         self.access_token = token
         self.refresh_token = data.get("refreshToken") or self.refresh_token
         self.expires_at = jwt_exp(token) or self.expires_at
+        new_refresh_exp = normalize_epoch(
+            data.get("refreshExpiresAt") or data.get("refresh_expires_at")
+        )
+        if new_refresh_exp:
+            self.refresh_expires_at = new_refresh_exp
         self.refresh_revoked = False
         self.refresh_identity_mismatch = False
         self.heartbeat_stopped = False
@@ -6791,6 +7013,8 @@ class AccountPool(object):
         self._page_cursors = {}
         # uid 排序表的缓存：池成员没变就直接复用，变了重建（见 _page_ranks）。
         self._page_order_cache = None
+        # Slow mode: realm -> currently locked account uid.
+        self._slow_active = {}
         self.affinity = SessionAffinity()
 
     def load(self):
@@ -7357,19 +7581,18 @@ class AccountPool(object):
 
         if slots is None:
             slots = wb_settings.proxy_slots(self.dir)
-        by_id = {entry["id"]: entry for entry in slots if entry.get("enabled")}
+        policy = wb_settings.proxy_health_config(self.dir).get("failover_policy", "none")
         with self._lock:
             for account in self.accounts:
-                slot = by_id.get(account.proxy_slot)
-                if slot:
-                    account.proxy = wb_settings.resolve_proxy_url(
-                        slot["url"], uid=account.uid
-                    )
-                else:
-                    account.proxy = (
-                        wb_settings.resolve_proxy_url(account.proxy_legacy, uid=account.uid)
-                        if account.proxy_legacy else ""
-                    )
+                proxy_url, eff_slot = wb_settings.resolve_effective_slot_proxy(
+                    slots,
+                    account.proxy_slot,
+                    account.uid,
+                    failover_policy=policy,
+                    fallback_legacy=account.proxy_legacy,
+                )
+                account.proxy = proxy_url
+                account.effective_proxy_slot = eff_slot
 
     def apply_reserve_credits(self, values=None, free_models=None):
         """Re-resolve the low-credit guard for every account.
@@ -7858,6 +8081,91 @@ class AccountPool(object):
             return account
         return self._rotate_pick(snapshot, exclude, model, cursor_key=page)
 
+    def slow_active_uid(self, realm):
+        with self._lock:
+            return self._slow_active.get(str(realm or "").strip().lower(), "")
+
+    def slow_active_snapshot(self):
+        with self._lock:
+            return dict(self._slow_active)
+
+    def pick_slow_mode(self, realm=None, exclude=None, model=None, allowed=None,
+                       scope=None, prefer_expiring=False, prefer_uid=None):
+        """Stick to one healthy account per realm; rotate only when it is limited.
+
+        When ``prefer_uid`` is passed (by the optional ``spread_sessions`` sub-mode),
+        that session-affinity account wins if eligible without changing the realm pin.
+        """
+        exclude = set(exclude or ())
+        rkey = str(realm or "").strip().lower()
+        with self._lock:
+            snapshot = [a for a in self.accounts if not realm or a.realm == realm]
+            pinned_uid = self._slow_active.get(rkey, "")
+        if scope is not None:
+            snapshot = [a for a in snapshot if wb_pool_scope.in_scope(a, scope)]
+        if allowed is not None:
+            snapshot = [a for a in snapshot if a.uid in allowed]
+        if not snapshot:
+            return None
+        now_ts = time.time()
+
+        def _eligible(acct):
+            if acct.uid in exclude:
+                return False
+            if float(getattr(acct, "degrade_until", 0.0) or 0.0) > now_ts:
+                return False
+            return bool(acct.ready(model=model))
+
+        preferred = str(prefer_uid or "").strip()
+        if preferred:
+            for acct in snapshot:
+                if acct.uid == preferred and _eligible(acct):
+                    return acct
+
+        prev_idx = -1
+        for i, acct in enumerate(snapshot):
+            if acct.uid == pinned_uid:
+                prev_idx = i
+                if _eligible(acct):
+                    return acct
+                break
+
+        # Start right after the previously locked account so switching advances
+        # deterministically to the next healthy peer.
+        ordered = (snapshot[prev_idx + 1:] + snapshot[:prev_idx + 1]
+                   if prev_idx >= 0 else snapshot)
+        if prefer_expiring:
+            candidates = []
+            for pos, acct in enumerate(ordered):
+                if not _eligible(acct):
+                    continue
+                exp_sec = None
+                fn = getattr(acct, "soonest_expiring_seconds", None)
+                if callable(fn):
+                    exp_sec = fn()
+                candidates.append((
+                    1 if acct.in_login_warmup(now_ts) else 0,
+                    0 if exp_sec is not None else 1,
+                    float(exp_sec) if exp_sec is not None else float("inf"),
+                    pos,
+                    acct,
+                ))
+            if candidates:
+                candidates.sort(key=lambda item: item[:4])
+                chosen = candidates[0][4]
+                with self._lock:
+                    self._slow_active[rkey] = chosen.uid
+                return chosen
+            return None
+        mature = [a for a in ordered if not a.in_login_warmup(now_ts)]
+        warming = [a for a in ordered if a.in_login_warmup(now_ts)]
+        for acct in mature + warming:
+            if _eligible(acct):
+                with self._lock:
+                    self._slow_active[rkey] = acct.uid
+                return acct
+        return None
+
     def pick(self, realm=None, exclude=None, model=None, page=None, allowed=None,
              scope=None):
         exclude = exclude or set()
@@ -8177,6 +8485,20 @@ class AccountPool(object):
                 if account.access_token: return account
             return candidates[0] if candidates else None
 
+    def representative_candidates(self, realm=None, scope=None, limit=5):
+        with self._lock:
+            candidates = [a for a in self.accounts if not realm or a.realm == realm]
+            if scope is not None:
+                candidates = [a for a in candidates
+                              if wb_pool_scope.in_scope(a, scope)]
+            usable = [a for a in candidates if a.credential_usable]
+            fallback = [a for a in candidates
+                        if not a.credential_usable
+                        and a.access_token
+                        and not getattr(a, "account_banned", False)
+                        and not getattr(a, "token_expired", False)]
+            return (usable + fallback)[:max(1, int(limit or 5))]
+
     def find_unique(self, ref):
         """Resolve a pinned-route ref to exactly one account.
 
@@ -8367,6 +8689,104 @@ class AccountPool(object):
                 started["reloginUid"] = relogin_out[0]
         return started
 
+    def start_device_login(self, realm="cn", platform="CLI", proxy_slot=None,
+                           product=None, warmup_minutes=None, relogin_uid=None,
+                           force=False):
+        """Device-code login: /v2/plugin/device/auth/code.
+
+        Returns a device code + browser URL; polling reuses poll_login(state)
+        against /v2/plugin/auth/token?state=<deviceCode> (the same state
+        exchange the browser login uses).
+        """
+        _check_login_rate_limit(relogin_uid, force=bool(force))
+        clean_product = ""
+        if product is not None:
+            raw_prod = str(product).strip().lower()
+            if raw_prod and raw_prod not in wb_identity.VALID_PRODUCTS:
+                raise ValueError("product must be 'workbuddy', 'vscode', or 'cli'")
+            clean_product = raw_prod
+        cap_token = []
+        relogin_out = []
+        slot_id, proxy_url = self._login_proxy(
+            proxy_slot, (), slot_counts=None, cap_token=cap_token,
+            relogin_uid=relogin_uid, realm=realm, relogin_out=relogin_out,
+        )
+        try:
+            cfg = get_realm_config(realm)
+            pool_dir = getattr(self, "dir", "")
+            url = cfg["chat_upstream"] + DEVICE_AUTH_CODE_PATH
+            headers = {
+                "Content-Type": "application/json",
+                "Accept": "application/json, text/plain, */*",
+                "X-Requested-With": "XMLHttpRequest",
+                "User-Agent": cfg["billing_ua"],
+                "Origin": cfg["origin"],
+                "Referer": cfg["origin"] + "/",
+            }
+            login_device_token = self._login_device_token(realm)
+            if login_device_token:
+                headers["X-Device-Token"] = login_device_token
+            try:
+                heartbeat_on = bool(pool_dir and wb_settings.session_heartbeat_config(
+                    pool_dir).get("enabled"))
+            except Exception:
+                heartbeat_on = False
+            login_device_id = ""
+            if realm == "cn" and heartbeat_on:
+                login_device_id = str(uuid.uuid4())
+                headers.update(device_report_headers(login_device_id))
+            payload = http_json(
+                url, data=json.dumps({"platform": platform}).encode("utf-8"),
+                method="POST", headers=headers, timeout=30, retries=2,
+                log=self.log, proxy=proxy_url,
+            )
+        finally:
+            if cap_token:
+                with self._lock:
+                    cap_res = getattr(self, "_login_slot_cap_reserved", None)
+                    if isinstance(cap_res, dict):
+                        for sid in cap_token:
+                            left = cap_res.get(sid, 0) - 1
+                            if left > 0:
+                                cap_res[sid] = left
+                            else:
+                                cap_res.pop(sid, None)
+        data = payload.get("data") if isinstance(payload, dict) else {}
+        if not isinstance(data, dict):
+            data = {}
+        device_code = str(
+            data.get("deviceCode") or data.get("device_code")
+            or data.get("code") or data.get("state") or ""
+        ).strip()
+        auth_url = str(
+            data.get("authUrl") or data.get("auth_url")
+            or data.get("verificationUri") or data.get("verification_uri")
+            or data.get("loginUrl") or data.get("url") or ""
+        ).strip()
+        if not device_code:
+            raise RuntimeError("device/auth/code returned no deviceCode: %s" % payload)
+        if not auth_url:
+            auth_url = "%s/console/client-login?deviceCode=%s" % (
+                cfg["origin"], urllib.parse.quote(device_code))
+        with self._lock:
+            self.logins[device_code] = {
+                "created": time.time(), "platform": platform,
+                "realm": realm, "proxy_slot": slot_id, "proxy": proxy_url,
+                "auto_slot": str(proxy_slot or "").strip() == LOGIN_SLOT_AUTO,
+                "device_token": login_device_token,
+                "device_id": login_device_id,
+                "mode": "device", "device_code": device_code,
+            }
+            if clean_product:
+                self.logins[device_code]["product"] = clean_product
+        _record_login_attempt(relogin_uid)
+        return {
+            "state": device_code, "deviceCode": device_code,
+            "authUrl": auth_url, "realm": realm, "platform": platform,
+            "mode": "device", "proxySlot": slot_id, "proxy": proxy_url,
+            "product": clean_product or None,
+        }
+
     def _login_device_token(self, realm):
         """Resolve X-Device-Token for OAuth login endpoints (auth/state, auth/token)."""
         pool_dir = getattr(self, "dir", "")
@@ -8382,30 +8802,105 @@ class AccountPool(object):
                 return sanitize_header_value(tok)
         if not pool_dir:
             return ""
-        return sanitize_header_value(resolve_device_token(pool_dir, uid=""))
+        tok = sanitize_header_value(resolve_device_token(pool_dir, uid=""))
+        if tok:
+            return tok
+        return sanitize_header_value(self._fallback_login_device_token(pool_dir, realm))
+
+    def _fallback_login_device_token(self, pool_dir, realm):
+        """Directory mode without default.txt: borrow a fresh per-account token.
+
+        Strict per-UID lookup avoids cross-account fallback for runtime traffic,
+        but starting a brand-new CN OAuth session with no X-Device-Token at all
+        leaves the grant unbound to a TuringShield device. Prefer a token from an
+        account matching the configured default product, else the freshest file.
+        """
+        try:
+            cfg = wb_settings.upstream_config(pool_dir) or {}
+        except Exception:
+            cfg = {}
+        path = str(cfg.get("device_token_file") or "").strip()
+        if not path or not os.path.isdir(path):
+            return ""
+        try:
+            prefer_product = str(wb_settings.default_login_product(pool_dir, realm) or "")
+        except Exception:
+            prefer_product = ""
+        now = time.time()
+        candidates = []
+        try:
+            names = os.listdir(path)
+        except OSError:
+            return ""
+        for name in names:
+            if not name.endswith(".txt") or name == "default.txt":
+                continue
+            uid = name[:-4]
+            if not sanitize_device_token_uid(uid):
+                continue
+            full = os.path.join(path, name)
+            try:
+                if not os.path.isfile(full):
+                    continue
+                mtime = os.path.getmtime(full)
+                if now - mtime > 1800:
+                    continue
+            except OSError:
+                continue
+            prod = ""
+            try:
+                acct = self.get(uid)
+                prod = str(getattr(acct, "product", "") or "") if acct is not None else ""
+            except Exception:
+                prod = ""
+            rank = 0 if (prefer_product and prod == prefer_product) else 1
+            candidates.append((rank, -mtime, full))
+        candidates.sort()
+        for _rank, _mtime, full in candidates:
+            tok = _read_device_token_file(full)
+            if tok and valid_device_token(tok):
+                return tok
+        return ""
 
     def _start_login(self, realm, platform, slot_id, proxy_url, auto_slot):
         cfg = get_realm_config(realm)
         pool_dir = getattr(self, "dir", "")
         cn_linux = wb_identity.cn_linux_client_enabled(pool_dir, realm, "workbuddy")
+        cn_legacy = wb_identity.cn_legacy_279_enabled(pool_dir, realm, "workbuddy")
         url = "%s%s?platform=%s" % (cfg["chat_upstream"], AUTH_STATE_PATH, urllib.parse.quote(str(platform)))
+        if cn_linux:
+            login_ua = wb_identity.desktop_ua("cn", accounts_dir=pool_dir)
+        elif cn_legacy:
+            login_ua = "WorkBuddy/" + wb_identity.desktop_version("cn", accounts_dir=pool_dir)
+        else:
+            login_ua = cfg["billing_ua"]
         headers = {
             "Content-Type": "application/json",
             "Accept": "application/json, text/plain, */*",
             "X-Requested-With": "XMLHttpRequest",
-            "User-Agent": wb_identity.desktop_ua("cn", accounts_dir=pool_dir) if cn_linux else cfg["billing_ua"],
+            "User-Agent": login_ua,
             "Origin": cfg["origin"],
             "Referer": cfg["origin"] + "/",
         }
         if cn_linux:
             headers.update(wb_identity.desktop_client_headers("cn", accounts_dir=pool_dir))
             headers["X-Device-Token-Error"] = wb_identity.LINUX_DEVICE_TOKEN_ERROR
-        login_device_token = "" if cn_linux else self._login_device_token(realm)
+        login_device_token = "" if (cn_linux or cn_legacy) else self._login_device_token(realm)
         if login_device_token:
             headers["X-Device-Token"] = login_device_token
-        login_device_id = str(uuid.uuid4())
-        if realm == "cn":
-            headers.update(device_report_headers(login_device_id, "MacBook Pro"))
+        # X-Device-Id / X-Device-Name bind a desktop presence session that must
+        # follow up with sessions/report + heartbeat. Sending them while
+        # session_heartbeat is disabled (the default) makes upstream revoke the
+        # fresh grant (12153) within minutes; raw auth/state capture omits them.
+        login_device_id = ""
+        try:
+            heartbeat_on = bool(pool_dir and wb_settings.session_heartbeat_config(
+                pool_dir).get("enabled"))
+        except Exception:
+            heartbeat_on = False
+        if realm == "cn" and heartbeat_on and not cn_legacy:
+            login_device_id = str(uuid.uuid4())
+            headers.update(device_report_headers(login_device_id))
         payload = http_json(url, data=b"{}", method="POST", headers=headers,
                             timeout=30, retries=3, log=self.log, proxy=proxy_url)
         data = payload.get("data") or {}
@@ -8442,23 +8937,39 @@ class AccountPool(object):
                 return {"status": "expired", "message": "login window expired - start again"}
             realm = info.get("realm") or "intl"
             proxy_url = info.get("proxy") or ""
+            pool_dir = getattr(self, "dir", "")
+            cn_linux = wb_identity.cn_linux_client_enabled(pool_dir, realm, "workbuddy")
+            cn_legacy = wb_identity.cn_legacy_279_enabled(pool_dir, realm, "workbuddy")
             cfg = get_realm_config(realm)
             url = "%s%s?state=%s" % (cfg["chat_upstream"], AUTH_TOKEN_PATH, urllib.parse.quote(state))
+            if cn_linux:
+                login_ua = wb_identity.desktop_ua("cn", accounts_dir=pool_dir)
+            elif cn_legacy:
+                login_ua = "WorkBuddy/" + wb_identity.desktop_version("cn", accounts_dir=pool_dir)
+            else:
+                login_ua = cfg["billing_ua"]
             headers = {
                 "Content-Type": "application/json",
                 "Accept": "application/json, text/plain, */*",
                 "X-Requested-With": "XMLHttpRequest",
-                "User-Agent": cfg["billing_ua"],
+                "User-Agent": login_ua,
                 "Origin": cfg["origin"],
                 "Referer": cfg["origin"] + "/",
             }
-            login_device_token = sanitize_header_value(
-                info.get("device_token") or self._login_device_token(realm)
-            )
+            if cn_linux:
+                headers.update(wb_identity.desktop_client_headers("cn", accounts_dir=pool_dir))
+                headers["X-Device-Token-Error"] = wb_identity.LINUX_DEVICE_TOKEN_ERROR
+                login_device_token = ""
+            elif cn_legacy:
+                login_device_token = ""
+            else:
+                login_device_token = sanitize_header_value(
+                    info.get("device_token") or self._login_device_token(realm)
+                )
             if login_device_token:
                 headers["X-Device-Token"] = login_device_token
             try:
-                payload = http_json(url, method="GET", headers=headers, timeout=30, retries=2,
+                payload = http_json(url, method="GET", headers=headers, timeout=30, retries=1,
                                     proxy=proxy_url)
             except Exception as exc:
                 return {"status": "pending", "message": "poll error: %s" % exc}
@@ -8513,6 +9024,9 @@ class AccountPool(object):
                 "accessToken": token,
                 "refreshToken": data.get("refreshToken") or "",
                 "expiresAt": normalize_epoch(data.get("expiresAt")) or jwt_exp(token),
+                "refreshExpiresAt": normalize_epoch(
+                    data.get("refreshExpiresAt") or data.get("refresh_expires_at")
+                ) or 0,
                 "source": "oauth",
                 "enabled": True,
                 # Only the slot id is stored; copying its URL into the legacy
@@ -8558,10 +9072,10 @@ class AccountPool(object):
                 if reserved_slot:
                     with self._lock:
                         self._release_enable_slot_locked(reserved_slot, uid)
+            with self._lock: self.logins.pop(state, None)
             if realm == "cn" and warmup_minutes <= 0 and not getattr(account, "account_banned", False):
                 try: account.checkin(trigger="account_add")
                 except Exception: pass
-            with self._lock: self.logins.pop(state, None)
             result = {"status": "ok", "account": account.public()}
             if login_device_token:
                 acct_data["deviceToken"] = login_device_token
@@ -8617,6 +9131,9 @@ class AccountPool(object):
             "accessToken": token,
             "refreshToken": desktop_refresh_token(auth, key),
             "expiresAt": normalize_epoch(auth.get("expiresAt")) or jwt_exp(token),
+            "refreshExpiresAt": normalize_epoch(
+                auth.get("refreshExpiresAt") or auth.get("refresh_expires_at")
+            ) or 0,
             "source": source,
             "enabled": True,
         })
@@ -8732,15 +9249,45 @@ def active_client_uid():
             return uid
     return ""
 
+def _desktop_credential_realm(name):
+    """文件名 -> realm。兼容 current 与 workbuddy-desktop.<suffix>.info 备份。"""
+    low = str(name or "").lower()
+    if not low.endswith(".info"):
+        return ""
+    if "workbuddy-desktop-ai" in low or "workbuddy-desktop.ai" in low:
+        return "intl"
+    if low.startswith("workbuddy-desktop") or low.startswith("codebuddy-desktop"):
+        return "cn"
+    return ""
+
+
 def desktop_credential_candidates():
+    """All local desktop credential files, oldest first.
+
+    The official desktop client keeps a primary file plus rotating backups
+    (`workbuddy-desktop.<suffix>.info`).  Reading only the fixed name misses
+    a fresher backup; sorting by mtime lets the import loop apply older files
+    first and the newest one last (so the freshest token wins on add/overwrite).
+    """
     out = []
     for base in desktop_auth_dirs():
-        if not os.path.isdir(base): continue
-        for name, realm in (("workbuddy-desktop-ai.info", "intl"),
-                            ("workbuddy-desktop.info", "cn")):
+        if not os.path.isdir(base):
+            continue
+        try:
+            names = sorted(os.listdir(base))
+        except OSError:
+            continue
+        for name in names:
+            realm = _desktop_credential_realm(name)
+            if not realm:
+                continue
             path = os.path.join(base, name)
             if os.path.isfile(path) and (path, realm) not in out:
                 out.append((path, realm))
+    try:
+        out.sort(key=lambda item: os.path.getmtime(item[0]))
+    except OSError:
+        pass
     return out
 
 
@@ -8962,6 +9509,7 @@ def normalise_import_row(row, realm=None):
             "accessToken": row.get("access_token"),
             "refreshToken": row.get("refresh_token"),
             "expiresAt": row.get("expires_at"),
+            "refreshExpiresAt": row.get("refresh_expires_at"),
             "note": row.get("note") or "",
             "group": row.get("group") or "",
             "source": "cockpit",
@@ -9040,6 +9588,9 @@ def normalise_import_row(row, realm=None):
         "deviceToken": str(pick("deviceToken") or pick("device_token") or "").strip(),
         "expiresAt": (0 if api_key
                       else normalize_epoch(pick("expiresAt")) or jwt_exp(token)),
+        "refreshExpiresAt": normalize_epoch(
+            pick("refreshExpiresAt") or pick("refresh_expires_at")
+        ) or 0,
         "source": str(pick("source") or (SOURCE_API_KEY if api_key else "import")),
         # Drop imported proxy bindings; overwrite preserves the local binding in AccountPool.add().
         "proxySlot": "",

@@ -96,9 +96,21 @@ VIDEO_TASKS_PATH = "/v2/videos/tasks"
 
 # ---------------------------------------------------------------- 出站底座
 
-def _open(account, request, timeout):
+def _inference_direct(account):
+    try:
+        acct_dir = (getattr(account, "accounts_dir", "")
+                    or (os.path.dirname(account.path) if getattr(account, "path", "") else ""))
+        if not acct_dir:
+            return False
+        import wb_settings
+        return bool(wb_settings.upstream_config(acct_dir).get("inference_direct"))
+    except Exception:
+        return False
+
+
+def _open(account, request, timeout, direct=False):
     """Keep the prepared media request and its account proxy together."""
-    proxy = account.proxy
+    proxy = "" if direct else account.proxy
     redirects = urllib.request.HTTPRedirectHandler()
     visited = {}
     while True:
@@ -159,13 +171,19 @@ def _post(account, path, body, timeout, phase):
     `phase` 透传给 `describe_media_failure()`，因为它决定一个 400 是
     `REJECTED`（提交阶段、没扣钱、可立刻重试）还是 `UPSTREAM`（已经花过钱）。
     """
+    acct_dir = (getattr(account, "accounts_dir", "")
+                or (os.path.dirname(account.path) if getattr(account, "path", "") else ""))
+    gate_reason = wb_accounts.device_token_gate_block_reason(acct_dir, account)
+    if gate_reason:
+        raise wb_media.MediaError(
+            "UPSTREAM", "device-token gate: " + gate_reason, status=503, detail=gate_reason)
     url = account.chat_base_url() + path
     payload = json.dumps(body, ensure_ascii=False).encode("utf-8")
     request = urllib.request.Request(
         url, data=payload, method="POST",
         headers=account.headers(purpose="media", media_identity=_IDENTITY))
     try:
-        with _open(account, request, timeout) as response:
+        with _open(account, request, timeout, direct=_inference_direct(account)) as response:
             raw = response.read()
     except urllib.error.HTTPError as exc:
         text = _error_body(exc).decode("utf-8", "replace")
